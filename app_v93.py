@@ -1,6 +1,9 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM 血糖値3クラス分類 Streamlit アプリ（顔輪郭フィット・背景マスク改善・Boost補正版）
+IDDM 血糖値3クラス分類 Streamlit アプリ
+- MediaPipe 顔輪郭ポリゴンマスク（外周128・CLAHEなし・色味保持）
+- 顔未検出時はスキップ（Fallback切替可）
+- 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
 
 import io
@@ -14,6 +17,11 @@ import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    import mediapipe as mp
+except Exception:
+    mp = None
 
 # ---------------------------------------------------------------------------
 # パス・定数設定
@@ -32,19 +40,38 @@ CONFIDENCE_MARGIN_THRESHOLD = 0.25
 HISTORY_WINDOW_SIZE = 5
 
 CLASS_NAMES = {
-    0: "正常範囲 (Normal: 70-179 mg/dL)",
-    1: "高血糖 (Hyperglycemia: >=180 mg/dL)",
+    0: "正常範囲 (Normal: 70-299 mg/dL)",
+    1: "高血糖 (Hyperglycemia: >=300 mg/dL)",
     2: "低血糖 (Hypoglycemia: <70 mg/dL)",
 }
 
+FACE_OVAL_ORDERED_INDICES = [
+    10, 338, 297, 332, 284, 251, 389, 356, 454, 323,
+    361, 288, 397, 365, 379, 378, 400, 377, 152,
+    148, 176, 149, 150, 136, 172, 58, 132, 93, 234,
+    127, 162, 21, 54, 103, 67, 109,
+]
+
 
 # ---------------------------------------------------------------------------
-# 顔検出ラッパー（YuNet ランドマーク対応 + 近接アップ対応 Haar）
+# 顔輪郭ポリゴン抽出器（MediaPipe 優先 + YuNet / Haar フォールバック）
 # ---------------------------------------------------------------------------
-class FaceDetectorWrapper:
+class FacePolygonExtractor:
     def __init__(self, yunet_path: Path | None = None):
+        self.face_mesh = None
         self.yunet = None
         self.haar = None
+
+        if mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+            try:
+                self.face_mesh = mp.solutions.face_mesh.FaceMesh(
+                    static_image_mode=True,
+                    max_num_faces=1,
+                    refine_landmarks=False,
+                    min_detection_confidence=0.35,
+                )
+            except Exception:
+                self.face_mesh = None
 
         if yunet_path is not None and yunet_path.exists() and hasattr(cv2, "FaceDetectorYN"):
             try:
@@ -70,20 +97,54 @@ class FaceDetectorWrapper:
 
     @property
     def mode_label(self) -> str:
-        return "Face_ROI_YuNet" if self.yunet is not None else "Face_ROI_Haar"
+        if self.face_mesh is not None:
+            return "MP_FaceOval_Polygon"
+        if self.yunet is not None:
+            return "Face_ROI_YuNet"
+        return "Face_ROI_Haar"
 
-    def detect_largest_face(
+    def extract_polygon_and_bbox(
         self, img_bgr: np.ndarray
-    ) -> tuple[bool, tuple[int, int, int, int] | None, dict | None]:
-        """
-        戻り値: (found, (x, y, w, h), landmarks_dict)
-        landmarks_dict は元画像座標系での eyes / nose / mouth を保持する。
-        """
+    ) -> tuple[bool, np.ndarray | None, tuple[int, int, int, int] | None]:
         h, w = img_bgr.shape[:2]
         if h < 16 or w < 16:
             return False, None, None
 
-        # 1. FaceDetectorYN (YuNet) - アスペクト比維持パディング + ランドマーク復元
+        if self.face_mesh is not None:
+            try:
+                max_side = 1024
+                scale = 1.0
+                if max(h, w) > max_side:
+                    scale = max_side / float(max(h, w))
+                    work_bgr = cv2.resize(
+                        img_bgr,
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    work_bgr = img_bgr
+
+                rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+                res = self.face_mesh.process(rgb)
+                if res and res.multi_face_landmarks:
+                    lms = res.multi_face_landmarks[0].landmark
+                    pts = []
+                    for idx in FACE_OVAL_ORDERED_INDICES:
+                        if idx < len(lms):
+                            px = float(lms[idx].x) * w
+                            py = float(lms[idx].y) * h
+                            pts.append([px, py])
+                    if len(pts) >= 10:
+                        poly = np.asarray(pts, dtype=np.float32)
+                        x1 = max(0, int(np.floor(poly[:, 0].min())))
+                        y1 = max(0, int(np.floor(poly[:, 1].min())))
+                        x2 = min(w, int(np.ceil(poly[:, 0].max())))
+                        y2 = min(h, int(np.ceil(poly[:, 1].max())))
+                        if x2 > x1 + 8 and y2 > y1 + 8:
+                            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+            except Exception:
+                pass
+
         if self.yunet is not None:
             try:
                 det_size = 320
@@ -107,44 +168,16 @@ class FaceDetectorWrapper:
                     fy = (float(best[1]) - pad_y) / scale
                     fw = float(best[2]) / scale
                     fh = float(best[3]) / scale
-
                     if fw > 4.0 and fh > 4.0:
                         x1 = max(0, int(round(fx)))
                         y1 = max(0, int(round(fy)))
                         x2 = min(w, int(round(fx + fw)))
                         y2 = min(h, int(round(fy + fh)))
-
-                        lm = None
-                        if len(best) >= 14:
-                            def to_orig_pt(px_idx: int, py_idx: int):
-                                ox = (float(best[px_idx]) - pad_x) / scale
-                                oy = (float(best[py_idx]) - pad_y) / scale
-                                return (ox, oy)
-
-                            re_pt = to_orig_pt(4, 5)
-                            le_pt = to_orig_pt(6, 7)
-                            no_pt = to_orig_pt(8, 9)
-                            rm_pt = to_orig_pt(10, 11)
-                            lm_pt = to_orig_pt(12, 13)
-                            if all(
-                                np.isfinite(v)
-                                for pt in (re_pt, le_pt, no_pt, rm_pt, lm_pt)
-                                for v in pt
-                            ):
-                                lm = {
-                                    "right_eye": re_pt,
-                                    "left_eye": le_pt,
-                                    "nose": no_pt,
-                                    "right_mouth": rm_pt,
-                                    "left_mouth": lm_pt,
-                                }
-
                         if x2 > x1 and y2 > y1:
-                            return True, (x1, y1, x2 - x1, y2 - y1), lm
+                            return True, None, (x1, y1, x2 - x1, y2 - y1)
             except Exception:
                 pass
 
-        # 2. Haar Cascade フォールバック
         if self.haar is not None:
             try:
                 max_side = 640
@@ -161,21 +194,12 @@ class FaceDetectorWrapper:
 
                 dh, dw = det_bgr.shape[:2]
                 gray = cv2.cvtColor(det_bgr, cv2.COLOR_BGR2GRAY)
-
                 faces = self.haar.detectMultiScale(
                     gray,
                     scaleFactor=1.08,
                     minNeighbors=3,
                     minSize=(max(16, int(dw * 0.08)), max(16, int(dh * 0.08))),
                 )
-                if len(faces) == 0:
-                    faces = self.haar.detectMultiScale(
-                        gray,
-                        scaleFactor=1.05,
-                        minNeighbors=2,
-                        minSize=(max(16, int(dw * 0.10)), max(16, int(dh * 0.10))),
-                    )
-
                 if len(faces) > 0:
                     x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
                     if scale != 1.0:
@@ -184,7 +208,7 @@ class FaceDetectorWrapper:
                         fw = int(fw / scale)
                         fh = int(fh / scale)
                     if fw >= w * 0.08 and fh >= h * 0.08:
-                        return True, (int(x), int(y), int(fw), int(fh)), None
+                        return True, None, (int(x), int(y), int(fw), int(fh))
             except Exception:
                 pass
 
@@ -221,121 +245,96 @@ def decode_uploaded_image_bgr(file_bytes: bytes) -> np.ndarray | None:
         return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-def mask_face_contour_keep_color(
-    roi_bgr: np.ndarray,
-    roi_landmarks: dict | None = None,
+def cut_face_polygon_keep_color(
+    img_bgr: np.ndarray,
+    poly_pts: np.ndarray | None,
+    bbox: tuple[int, int, int, int],
     bg_gray: int = 128,
     enable_mask: bool = True,
+    pad_ratio: float = 0.06,
 ) -> np.ndarray:
-    """
-    切り出しROI内のランドマーク（目・口）から顔輪郭に近い楕円マスクを作成し、
-    外周の背景・髪・首端を単色グレーでマスクアウトする（CLAHEなし・色味保持）。
-    """
+    h, w = img_bgr.shape[:2]
+    bx, by, bw, bh = bbox
+
+    pad_x = int(round(bw * pad_ratio))
+    pad_y = int(round(bh * pad_ratio))
+    x1 = max(0, bx - pad_x)
+    y1 = max(0, by - pad_y)
+    x2 = min(w, bx + bw + pad_x)
+    y2 = min(h, by + bh + pad_y)
+
+    roi = img_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return img_bgr
     if not enable_mask:
-        return roi_bgr
+        return roi
 
-    h, w = roi_bgr.shape[:2]
-    if h < 8 or w < 8:
-        return roi_bgr
+    rh, rw = roi.shape[:2]
+    mask = np.zeros((rh, rw), dtype=np.float32)
 
-    if roi_landmarks is not None:
-        re_x, re_y = roi_landmarks["right_eye"]
-        le_x, le_y = roi_landmarks["left_eye"]
-        rm_x, rm_y = roi_landmarks["right_mouth"]
-        lm_x, lm_y = roi_landmarks["left_mouth"]
-
-        eye_cx = 0.5 * (re_x + le_x)
-        eye_cy = 0.5 * (re_y + le_y)
-        mouth_cx = 0.5 * (rm_x + lm_x)
-        mouth_cy = 0.5 * (rm_y + lm_y)
-
-        eye_dist = max(12.0, float(np.hypot(le_x - re_x, le_y - re_y)))
-        eye_to_mouth = max(14.0, float(np.hypot(mouth_cx - eye_cx, mouth_cy - eye_cy)))
-
-        # 顔中心は目と口の間よりわずかに上（眉間〜鼻梁付近）
-        center_x = int(np.clip(0.5 * (eye_cx + mouth_cx), w * 0.25, w * 0.75))
-        center_y = int(np.clip(eye_cy + eye_to_mouth * 0.42, h * 0.25, h * 0.75))
-
-        # 横幅は目間距離ベースで頬の輪郭にフィット、縦幅は目〜口距離ベースで額〜顎先にフィット
-        axis_x = int(np.clip(eye_dist * 1.18, w * 0.24, w * 0.44))
-        axis_y = int(np.clip(eye_to_mouth * 1.55, h * 0.28, h * 0.48))
+    if poly_pts is not None and len(poly_pts) >= 3:
+        shifted = poly_pts.copy()
+        shifted[:, 0] -= float(x1)
+        shifted[:, 1] -= float(y1)
+        poly_int = np.round(shifted).astype(np.int32).reshape((-1, 1, 2))
+        cv2.fillPoly(mask, [poly_int], 1.0)
+        blur_k = max(3, (min(rw, rh) // 64) | 1)
+        mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
     else:
-        center_x = w // 2
-        center_y = int(h * 0.48)
-        axis_x = max(4, int(w * 0.34))
-        axis_y = max(4, int(h * 0.40))
+        center = (rw // 2, int(rh * 0.48))
+        axes = (max(4, int(rw * 0.42)), max(4, int(rh * 0.46)))
+        cv2.ellipse(mask, center, axes, 0, 0, 360, 1.0, -1)
+        blur_k = max(5, (min(rw, rh) // 28) | 1)
+        mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
 
-    mask = np.zeros((h, w), dtype=np.float32)
-    cv2.ellipse(mask, (center_x, center_y), (axis_x, axis_y), 0, 0, 360, 1.0, -1)
-
-    blur_k = max(5, (min(w, h) // 32) | 1)
-    mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
     mask_3ch = mask[:, :, np.newaxis]
-
-    bg = np.full_like(roi_bgr, bg_gray, dtype=np.uint8)
-    out = roi_bgr.astype(np.float32) * mask_3ch + bg.astype(np.float32) * (1.0 - mask_3ch)
+    bg = np.full_like(roi, bg_gray, dtype=np.uint8)
+    out = roi.astype(np.float32) * mask_3ch + bg.astype(np.float32) * (1.0 - mask_3ch)
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def preprocess_face_only_keep_color(
     img_bgr: np.ndarray,
-    detector: FaceDetectorWrapper,
+    extractor: FacePolygonExtractor,
     enable_mask: bool = True,
     allow_fallback: bool = False,
 ) -> tuple[bool, np.ndarray, str]:
     h, w = img_bgr.shape[:2]
-    found, bbox, landmarks = detector.detect_largest_face(img_bgr)
+    found, poly_pts, bbox = extractor.extract_polygon_and_bbox(img_bgr)
     if found and bbox is not None:
-        x, y, fw, fh = bbox
-        cx = x + fw / 2.0
-        cy = y + fh * 0.52
-
-        # 顔輪郭に近づけるため枠をややコンパクトに設定
-        box_w = int(fw * 1.18)
-        box_h = int(fh * 1.42)
-
-        x1 = max(0, int(round(cx - box_w / 2.0)))
-        y1 = max(0, int(round(cy - box_h / 2.0)))
-        x2 = min(w, int(round(cx + box_w / 2.0)))
-        y2 = min(h, int(round(cy + box_h / 2.0)))
-
-        cropped = img_bgr[y1:y2, x1:x2]
-        if cropped.size > 0:
-            roi_landmarks = None
-            if landmarks is not None:
-                roi_landmarks = {
-                    k: (pt[0] - x1, pt[1] - y1) for k, pt in landmarks.items()
-                }
-            masked_bgr = mask_face_contour_keep_color(
-                cropped,
-                roi_landmarks=roi_landmarks,
-                bg_gray=128,
-                enable_mask=enable_mask,
-            )
-            return True, masked_bgr, detector.mode_label
+        cut_bgr = cut_face_polygon_keep_color(
+            img_bgr,
+            poly_pts=poly_pts,
+            bbox=bbox,
+            bg_gray=128,
+            enable_mask=enable_mask,
+            pad_ratio=0.06,
+        )
+        return True, cut_bgr, extractor.mode_label
 
     if not allow_fallback:
         return False, img_bgr, "Face_Not_Detected"
 
-    cx, cy = w / 2.0, h * 0.48
-    box_h = int(h * 0.68)
-    box_w = int(min(w * 0.72, box_h * 0.78))
-    x1 = max(0, int(cx - box_w / 2.0))
-    y1 = max(0, int(cy - box_h / 2.0))
+    box_w = int(w * 0.65)
+    box_h = int(h * 0.72)
+    x1 = max(0, (w - box_w) // 2)
+    y1 = max(0, int(h * 0.46) - box_h // 2)
     x2 = min(w, x1 + box_w)
     y2 = min(h, y1 + box_h)
-    cropped = img_bgr[y1:y2, x1:x2]
-    if cropped.size == 0:
-        cropped = img_bgr
-    masked_bgr = mask_face_contour_keep_color(
-        cropped, roi_landmarks=None, bg_gray=128, enable_mask=enable_mask
+    cut_bgr = cut_face_polygon_keep_color(
+        img_bgr,
+        poly_pts=None,
+        bbox=(x1, y1, max(1, x2 - x1), max(1, y2 - y1)),
+        bg_gray=128,
+        enable_mask=enable_mask,
+        pad_ratio=0.0,
     )
-    return True, masked_bgr, "Fallback_Rect"
+    return True, cut_bgr, "Fallback_Rect"
 
 
 @st.cache_resource
-def get_detector() -> FaceDetectorWrapper:
-    return FaceDetectorWrapper(DEFAULT_YUNET_ONNX)
+def get_extractor() -> FacePolygonExtractor:
+    return FacePolygonExtractor(DEFAULT_YUNET_ONNX)
 
 
 @st.cache_resource
@@ -422,17 +421,17 @@ def stabilize_history(
 # ---------------------------------------------------------------------------
 def main():
     st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
-    st.title("IDDM 血糖値3クラス分類（顔輪郭フィット・背景マスク改善版）")
+    st.title("IDDM 血糖値3クラス分類（MediaPipe輪郭ポリゴン・閾値<70/70-299/>=300）")
 
-    detector = get_detector()
+    extractor = get_extractor()
     model, device_str, err_msg = load_trained_model(str(MODEL_PATH))
 
     with st.sidebar:
         st.header("推論・前処理設定")
-        yunet_status = "ONNXあり" if detector.yunet is not None else "ONNXなし(Haar)"
-        st.caption(f"検出器: `{detector.mode_label}` ({yunet_status}) / Device: `{device_str}`")
+        mp_status = "MediaPipe有効" if extractor.face_mesh is not None else "フォールバック検出器"
+        st.caption(f"輪郭抽出: `{extractor.mode_label}` ({mp_status}) / Device: `{device_str}`")
 
-        enable_mask = st.checkbox("顔輪郭に合わせて外周をマスク（色味保持）", value=True)
+        enable_mask = st.checkbox("顔輪郭ポリゴンで背景を除去（色味保持）", value=True)
         allow_fallback = st.checkbox("顔未検出時も中央枠で判定する（Fallback）", value=False)
         show_roi_preview = st.checkbox("前処理後の切り出し画像を表示", value=True)
 
@@ -488,7 +487,7 @@ def main():
 
             face_ok, processed_bgr, mode_str = preprocess_face_only_keep_color(
                 img_bgr,
-                detector=detector,
+                extractor=extractor,
                 enable_mask=enable_mask,
                 allow_fallback=allow_fallback,
             )
