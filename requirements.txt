@@ -4,3 +4,4 @@ timm
 opencv-python-headless
 numpy
 Pillow
+mediapipe
