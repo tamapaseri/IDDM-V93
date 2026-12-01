@@ -1,7 +1,8 @@
 ﻿# -*- coding: utf-8 -*-
 """
 IDDM 血糖値3クラス分類 Streamlit アプリ
-- MediaPipe 不使用 / YuNet 5点ランドマーク + 顔枠から顔輪郭ポリゴンを生成
+- MediaPipe FaceLandmarker (Tasks API) による顔輪郭ポリゴン切り抜き優先
+- YuNet / Haar 輪郭ポリゴンへの自動フォールバック対応
 - 外周128単色マスク・CLAHEなし・色味保持
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
@@ -19,15 +20,30 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+except Exception:
+    mp = None
+    mp_python = None
+    mp_vision = None
+
 # ---------------------------------------------------------------------------
 # パス・定数設定
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
 DEFAULT_YUNET_ONNX = BASE_DIR / "face_detection_yunet_2023mar.onnx"
+DEFAULT_FACE_LANDMARKER_TASK = BASE_DIR / "face_landmarker.task"
+
 YUNET_ONNX_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
+FACE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 )
 
 IMAGE_SIZE = 224
@@ -45,73 +61,68 @@ CLASS_NAMES = {
     2: "低血糖 (Hypoglycemia: <70 mg/dL)",
 }
 
+FACE_OVAL_ORDERED_INDICES = [
+    10, 338, 297, 332, 284, 251, 389, 356, 454, 323,
+    361, 288, 397, 365, 379, 378, 400, 377, 152,
+    148, 176, 149, 150, 136, 172, 58, 132, 93, 234,
+    127, 162, 21, 54, 103, 67, 109,
+]
 
-def ensure_yunet_model(yunet_path: Path) -> Path | None:
-    if yunet_path.exists() and yunet_path.stat().st_size > 10_000:
-        return yunet_path
+
+def ensure_downloaded_file(target_path: Path, url: str, min_bytes: int = 100_000) -> Path | None:
+    if target_path.exists() and target_path.stat().st_size > min_bytes:
+        return target_path
     try:
-        yunet_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = yunet_path.with_suffix(".onnx.tmp")
-        urllib.request.urlretrieve(YUNET_ONNX_URL, str(tmp_path))
-        if tmp_path.exists() and tmp_path.stat().st_size > 10_000:
-            tmp_path.replace(yunet_path)
-            return yunet_path
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+        urllib.request.urlretrieve(url, str(tmp_path))
+        if tmp_path.exists() and tmp_path.stat().st_size > min_bytes:
+            tmp_path.replace(target_path)
+            return target_path
     except Exception:
         pass
     return None
 
 
-def build_face_contour_polygon(
+def build_fallback_contour_polygon(
     bbox: tuple[int, int, int, int],
     landmarks_5pt: np.ndarray | None,
 ) -> np.ndarray:
-    """
-    顔枠 (x, y, w, h) と YuNet 5点ランドマーク [right_eye, left_eye, nose, right_mouth, left_mouth]
-    から、顔の輪郭（額・こめかみ・頬・顎）に沿う閉じた多角形ポリゴンを生成する。
-    """
     x, y, w, h = [float(v) for v in bbox]
     cx = x + w * 0.5
     cy = y + h * 0.5
 
     if landmarks_5pt is not None and len(landmarks_5pt) >= 5:
-        re = landmarks_5pt[0]  # 右目
-        le = landmarks_5pt[1]  # 左目
-        nose = landmarks_5pt[2]  # 鼻先
-        rm = landmarks_5pt[3]  # 右口角
-        lm = landmarks_5pt[4]  # 左口角
-
+        re, le, nose, rm, lm = landmarks_5pt[:5]
         eye_mid = 0.5 * (re + le)
         mouth_mid = 0.5 * (rm + lm)
         eye_vec = le - re
         eye_dist = max(float(np.linalg.norm(eye_vec)), w * 0.25)
-        u_x = eye_vec / (np.linalg.norm(eye_vec) + 1e-6)  # 左右軸（右->左）
-        v_y = np.array([-u_x[1], u_x[0]], dtype=np.float32)  # 上下軸（上->下）
+        u_x = eye_vec / (np.linalg.norm(eye_vec) + 1e-6)
+        v_y = np.array([-u_x[1], u_x[0]], dtype=np.float32)
         if float(np.dot(mouth_mid - eye_mid, v_y)) < 0:
             v_y = -v_y
 
-        # 顔の中心軸は目の中点・鼻・口の中点を平均して安定化
         axis_x = float(np.clip(0.45 * eye_mid[0] + 0.30 * nose[0] + 0.25 * mouth_mid[0], x + w * 0.2, x + w * 0.8))
         axis_y = float(np.clip(0.50 * eye_mid[1] + 0.50 * nose[1], y + h * 0.25, y + h * 0.75))
         center = np.array([axis_x, axis_y], dtype=np.float32)
 
-        # 目-口距離を基準に顎先・額上部の位置を推定
         vert_span = max(float(np.linalg.norm(mouth_mid - eye_mid)), h * 0.32)
-        forehead_top = center - v_y * (vert_span * 1.18)
-        chin_tip = center + v_y * (vert_span * 1.38)
+        forehead_top = center - v_y * (vert_span * 1.24)
+        chin_tip = center + v_y * (vert_span * 1.40)
 
-        half_w_cheek = max(w * 0.48, eye_dist * 0.98)
-        half_w_temple = max(w * 0.44, eye_dist * 0.90)
-        half_w_jaw = max(w * 0.32, float(np.linalg.norm(lm - rm)) * 0.78)
+        half_w_cheek = max(w * 0.50, eye_dist * 1.02)
+        half_w_temple = max(w * 0.46, eye_dist * 0.94)
+        half_w_jaw = max(w * 0.34, float(np.linalg.norm(lm - rm)) * 0.80)
 
         cheek_y_offset = float(np.dot(nose - center, v_y)) + vert_span * 0.12
         jaw_y_offset = float(np.dot(mouth_mid - center, v_y)) + vert_span * 0.48
-        temple_y_offset = -vert_span * 0.55
+        temple_y_offset = -vert_span * 0.58
 
-        # 時計回りに輪郭ポリゴン頂点を構成
         pts = [
-            forehead_top - u_x * (half_w_temple * 0.35),
+            forehead_top - u_x * (half_w_temple * 0.38),
             forehead_top,
-            forehead_top + u_x * (half_w_temple * 0.35),
+            forehead_top + u_x * (half_w_temple * 0.38),
             center + v_y * temple_y_offset + u_x * half_w_temple,
             center + v_y * cheek_y_offset + u_x * half_w_cheek,
             center + v_y * jaw_y_offset + u_x * half_w_jaw,
@@ -124,33 +135,72 @@ def build_face_contour_polygon(
         ]
         return np.asarray(pts, dtype=np.float32)
 
-    # 5点ランドマークがない場合でも8角形の顔輪郭ポリゴンを構成
-    rx = w * 0.46
-    ry = h * 0.50
-    pts_rect = [
-        [cx - rx * 0.35, cy - ry * 0.96],
-        [cx + rx * 0.35, cy - ry * 0.96],
-        [cx + rx * 0.95, cy - ry * 0.35],
-        [cx + rx * 0.98, cy + ry * 0.25],
-        [cx + rx * 0.52, cy + ry * 0.88],
-        [cx, cy + ry * 1.00],
-        [cx - rx * 0.52, cy + ry * 0.88],
-        [cx - rx * 0.98, cy + ry * 0.25],
-        [cx - rx * 0.95, cy - ry * 0.35],
-    ]
-    return np.asarray(pts_rect, dtype=np.float32)
+    rx = w * 0.48
+    ry = h * 0.52
+    return np.asarray(
+        [
+            [cx - rx * 0.35, cy - ry * 0.98],
+            [cx + rx * 0.35, cy - ry * 0.98],
+            [cx + rx * 0.96, cy - ry * 0.35],
+            [cx + rx * 0.98, cy + ry * 0.25],
+            [cx + rx * 0.52, cy + ry * 0.88],
+            [cx, cy + ry * 1.00],
+            [cx - rx * 0.52, cy + ry * 0.88],
+            [cx - rx * 0.98, cy + ry * 0.25],
+            [cx - rx * 0.96, cy - ry * 0.35],
+        ],
+        dtype=np.float32,
+    )
 
 
-# ---------------------------------------------------------------------------
-# YuNet / OpenCV 輪郭ポリゴン抽出器（MediaPipe 不使用）
-# ---------------------------------------------------------------------------
-class YuNetPolygonExtractor:
-    def __init__(self, yunet_path: Path | None = DEFAULT_YUNET_ONNX):
+class FaceContourPolygonExtractor:
+    def __init__(
+        self,
+        task_path: Path | None = DEFAULT_FACE_LANDMARKER_TASK,
+        yunet_path: Path | None = DEFAULT_YUNET_ONNX,
+    ):
+        self.landmarker = None
+        self.legacy_mesh = None
         self.yunet = None
         self.haar = None
         self.init_error = ""
 
-        resolved_yunet = ensure_yunet_model(yunet_path) if yunet_path is not None else None
+        # 1. MediaPipe Tasks API (FaceLandmarker)
+        if mp is not None and mp_python is not None and mp_vision is not None and task_path is not None:
+            resolved_task = ensure_downloaded_file(task_path, FACE_LANDMARKER_URL, min_bytes=100_000)
+            if resolved_task is not None:
+                try:
+                    base_options = mp_python.BaseOptions(
+                        model_asset_buffer=resolved_task.read_bytes()
+                    )
+                    options = mp_vision.FaceLandmarkerOptions(
+                        base_options=base_options,
+                        running_mode=mp_vision.RunningMode.IMAGE,
+                        num_faces=1,
+                        min_face_detection_confidence=0.35,
+                        min_face_presence_confidence=0.35,
+                    )
+                    self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+                except Exception as e:
+                    self.init_error = str(e)
+                    self.landmarker = None
+            else:
+                self.init_error = "face_landmarker.task の取得に失敗しました"
+
+        # 2. 旧 MediaPipe Solutions API（互換用）
+        if self.landmarker is None and mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+            try:
+                self.legacy_mesh = mp.solutions.face_mesh.FaceMesh(
+                    static_image_mode=True,
+                    max_num_faces=1,
+                    refine_landmarks=False,
+                    min_detection_confidence=0.35,
+                )
+            except Exception:
+                self.legacy_mesh = None
+
+        # 3. YuNet フォールバック
+        resolved_yunet = ensure_downloaded_file(yunet_path, YUNET_ONNX_URL, min_bytes=10_000) if yunet_path is not None else None
         if resolved_yunet is not None and hasattr(cv2, "FaceDetectorYN"):
             try:
                 self.yunet = cv2.FaceDetectorYN.create(
@@ -161,10 +211,10 @@ class YuNetPolygonExtractor:
                     nms_threshold=0.3,
                     top_k=50,
                 )
-            except Exception as e:
-                self.init_error = str(e)
+            except Exception:
                 self.yunet = None
 
+        # 4. Haar フォールバック
         try:
             cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             if Path(cascade_path).exists():
@@ -176,15 +226,46 @@ class YuNetPolygonExtractor:
 
     @property
     def is_polygon_active(self) -> bool:
-        return (self.yunet is not None) or (self.haar is not None)
+        return any(x is not None for x in (self.landmarker, self.legacy_mesh, self.yunet, self.haar))
 
     @property
     def mode_label(self) -> str:
+        if self.landmarker is not None:
+            return "MP_FaceLandmarker_Polygon"
+        if self.legacy_mesh is not None:
+            return "MP_LegacyMesh_Polygon"
         if self.yunet is not None:
             return "YuNet_Landmark_Polygon"
         if self.haar is not None:
             return "Haar_Contour_Polygon"
         return "No_Detector"
+
+    def _expand_polygon_slightly(self, poly: np.ndarray, scale: float = 1.06) -> np.ndarray:
+        if len(poly) < 3:
+            return poly
+        center = poly.mean(axis=0, keepdims=True)
+        return center + (poly - center) * scale
+
+    def _landmarks_to_polygon_and_bbox(
+        self, lms, orig_w: int, orig_h: int
+    ) -> tuple[bool, np.ndarray | None, tuple[int, int, int, int] | None]:
+        pts = []
+        for idx in FACE_OVAL_ORDERED_INDICES:
+            if idx < len(lms):
+                px = float(lms[idx].x) * orig_w
+                py = float(lms[idx].y) * orig_h
+                pts.append([px, py])
+        if len(pts) < 10:
+            return False, None, None
+
+        poly = self._expand_polygon_slightly(np.asarray(pts, dtype=np.float32), scale=1.06)
+        x1 = max(0, int(np.floor(poly[:, 0].min())))
+        y1 = max(0, int(np.floor(poly[:, 1].min())))
+        x2 = min(orig_w, int(np.ceil(poly[:, 0].max())))
+        y2 = min(orig_h, int(np.ceil(poly[:, 1].max())))
+        if x2 > x1 + 8 and y2 > y1 + 8:
+            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+        return False, None, None
 
     def extract_polygon_and_bbox(
         self, img_bgr: np.ndarray
@@ -193,7 +274,45 @@ class YuNetPolygonExtractor:
         if h < 16 or w < 16:
             return False, None, None
 
-        # 1. YuNet 検出 + 5点ランドマークから顔輪郭ポリゴンを生成
+        max_side = 1024
+        if max(h, w) > max_side:
+            scale = max_side / float(max(h, w))
+            work_bgr = cv2.resize(
+                img_bgr,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            work_bgr = img_bgr
+
+        rgb = np.ascontiguousarray(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB))
+
+        # 1. MediaPipe FaceLandmarker
+        if self.landmarker is not None:
+            try:
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = self.landmarker.detect(mp_image)
+                if res and res.face_landmarks:
+                    ok, poly, bbox = self._landmarks_to_polygon_and_bbox(res.face_landmarks[0], w, h)
+                    if ok:
+                        return True, poly, bbox
+            except Exception:
+                pass
+
+        # 2. 旧 MediaPipe FaceMesh
+        if self.legacy_mesh is not None:
+            try:
+                res = self.legacy_mesh.process(rgb)
+                if res and res.multi_face_landmarks:
+                    ok, poly, bbox = self._landmarks_to_polygon_and_bbox(
+                        res.multi_face_landmarks[0].landmark, w, h
+                    )
+                    if ok:
+                        return True, poly, bbox
+            except Exception:
+                pass
+
+        # 3. YuNet フォールバック
         if self.yunet is not None:
             try:
                 det_size = 320
@@ -210,9 +329,7 @@ class YuNetPolygonExtractor:
                 self.yunet.setInputSize((det_size, det_size))
                 _, faces = self.yunet.detect(canvas)
                 if faces is not None and len(faces) > 0:
-                    best = max(
-                        faces, key=lambda f: max(0.0, float(f[2])) * max(0.0, float(f[3]))
-                    )
+                    best = max(faces, key=lambda f: max(0.0, float(f[2])) * max(0.0, float(f[3])))
                     fx = (float(best[0]) - pad_x) / scale
                     fy = (float(best[1]) - pad_y) / scale
                     fw = float(best[2]) / scale
@@ -230,7 +347,7 @@ class YuNetPolygonExtractor:
                                 ],
                                 dtype=np.float32,
                             )
-                        poly = build_face_contour_polygon((fx, fy, fw, fh), lm_5pt)
+                        poly = build_fallback_contour_polygon((fx, fy, fw, fh), lm_5pt)
                         x1 = max(0, int(np.floor(poly[:, 0].min())))
                         y1 = max(0, int(np.floor(poly[:, 1].min())))
                         x2 = min(w, int(np.ceil(poly[:, 0].max())))
@@ -240,7 +357,7 @@ class YuNetPolygonExtractor:
             except Exception:
                 pass
 
-        # 2. Haar Cascade フォールバック + 輪郭ポリゴン生成
+        # 4. Haar フォールバック
         if self.haar is not None:
             try:
                 max_side_haar = 640
@@ -271,7 +388,7 @@ class YuNetPolygonExtractor:
                         fw = int(fw / scale)
                         fh = int(fh / scale)
                     if fw >= w * 0.08 and fh >= h * 0.08:
-                        poly = build_face_contour_polygon((x, y, fw, fh), None)
+                        poly = build_fallback_contour_polygon((x, y, fw, fh), None)
                         x1 = max(0, int(np.floor(poly[:, 0].min())))
                         y1 = max(0, int(np.floor(poly[:, 1].min())))
                         x2 = min(w, int(np.ceil(poly[:, 0].max())))
@@ -284,9 +401,6 @@ class YuNetPolygonExtractor:
         return False, None, None
 
 
-# ---------------------------------------------------------------------------
-# モデル定義・前処理・推論ヘルパー
-# ---------------------------------------------------------------------------
 class Unified3ClassModel(nn.Module):
     def __init__(self, feat_dim: int, num_classes: int = NUM_CLASSES):
         super().__init__()
@@ -320,7 +434,7 @@ def cut_face_polygon_keep_color(
     bbox: tuple[int, int, int, int],
     bg_gray: int = 128,
     enable_mask: bool = True,
-    pad_ratio: float = 0.05,
+    pad_ratio: float = 0.06,
 ) -> np.ndarray:
     h, w = img_bgr.shape[:2]
     bx, by, bw, bh = bbox
@@ -350,8 +464,8 @@ def cut_face_polygon_keep_color(
         blur_k = max(3, (min(rw, rh) // 80) | 1)
         mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
     else:
-        fallback_poly = build_face_contour_polygon((0, 0, rw, rh), None)
-        poly_int = np.round(fallback_poly).astype(np.int32).reshape((-1, 1, 2))
+        fb_poly = build_fallback_contour_polygon((0, 0, rw, rh), None)
+        poly_int = np.round(fb_poly).astype(np.int32).reshape((-1, 1, 2))
         cv2.fillPoly(mask, [poly_int], 1.0)
         blur_k = max(3, (min(rw, rh) // 80) | 1)
         mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
@@ -364,7 +478,7 @@ def cut_face_polygon_keep_color(
 
 def preprocess_face_only_keep_color(
     img_bgr: np.ndarray,
-    extractor: YuNetPolygonExtractor,
+    extractor: FaceContourPolygonExtractor,
     enable_mask: bool = True,
     allow_fallback: bool = False,
 ) -> tuple[bool, np.ndarray, str]:
@@ -377,7 +491,7 @@ def preprocess_face_only_keep_color(
             bbox=bbox,
             bg_gray=128,
             enable_mask=enable_mask,
-            pad_ratio=0.05,
+            pad_ratio=0.06,
         )
         return True, cut_bgr, extractor.mode_label
 
@@ -391,7 +505,7 @@ def preprocess_face_only_keep_color(
     x2 = min(w, x1 + box_w)
     y2 = min(h, y1 + box_h)
     fb_bbox = (x1, y1, max(1, x2 - x1), max(1, y2 - y1))
-    fb_poly = build_face_contour_polygon(fb_bbox, None)
+    fb_poly = build_fallback_contour_polygon(fb_bbox, None)
     cut_bgr = cut_face_polygon_keep_color(
         img_bgr,
         poly_pts=fb_poly,
@@ -404,8 +518,11 @@ def preprocess_face_only_keep_color(
 
 
 @st.cache_resource
-def get_extractor() -> YuNetPolygonExtractor:
-    return YuNetPolygonExtractor(DEFAULT_YUNET_ONNX)
+def get_extractor() -> FaceContourPolygonExtractor:
+    return FaceContourPolygonExtractor(
+        task_path=DEFAULT_FACE_LANDMARKER_TASK,
+        yunet_path=DEFAULT_YUNET_ONNX,
+    )
 
 
 @st.cache_resource
@@ -487,12 +604,9 @@ def stabilize_history(
     return final_id, final_conf, final_id, updated_hist
 
 
-# ---------------------------------------------------------------------------
-# UI メイン
-# ---------------------------------------------------------------------------
 def main():
     st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
-    st.title("IDDM 血糖値3クラス分類（YuNet ランドマーク輪郭ポリゴン版）")
+    st.title("IDDM 血糖値3クラス分類（FaceLandmarker 輪郭ポリゴン版）")
 
     extractor = get_extractor()
     model, device_str, err_msg = load_trained_model(str(MODEL_PATH))
@@ -501,6 +615,8 @@ def main():
         st.header("推論・前処理設定")
         status_text = "ポリゴン有効" if extractor.is_polygon_active else "検出器未初期化"
         st.caption(f"輪郭抽出: `{extractor.mode_label}` ({status_text}) / Device: `{device_str}`")
+        if extractor.landmarker is None and extractor.init_error:
+            st.caption(f"FaceLandmarker詳細: `{extractor.init_error}`")
 
         enable_mask = st.checkbox("顔輪郭ポリゴンで背景を除去（色味保持）", value=True)
         allow_fallback = st.checkbox("顔未検出時も中央枠で判定する（Fallback）", value=False)
