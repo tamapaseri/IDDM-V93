@@ -1,13 +1,14 @@
 ﻿# -*- coding: utf-8 -*-
 """
 IDDM 血糖値3クラス分類 Streamlit アプリ
-- MediaPipe 顔輪郭ポリゴンマスク（外周128・CLAHEなし・色味保持）
-- 顔未検出時はスキップ（Fallback切替可）
+- MediaPipe Tasks API (FaceLandmarker) による顔輪郭ポリゴン切り抜き対応
+- 外周128単色マスク・CLAHEなし・色味保持
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
 
 import io
 from pathlib import Path
+import urllib.request
 
 import cv2
 import numpy as np
@@ -20,8 +21,12 @@ import torch.nn.functional as F
 
 try:
     import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
 except Exception:
     mp = None
+    mp_python = None
+    mp_vision = None
 
 # ---------------------------------------------------------------------------
 # パス・定数設定
@@ -29,6 +34,11 @@ except Exception:
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
 DEFAULT_YUNET_ONNX = BASE_DIR / "face_detection_yunet_2023mar.onnx"
+DEFAULT_FACE_LANDMARKER_TASK = BASE_DIR / "face_landmarker.task"
+FACE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
 
 IMAGE_SIZE = 224
 MODEL_NAME = "mobilenetv3_small_100"
@@ -45,6 +55,7 @@ CLASS_NAMES = {
     2: "低血糖 (Hypoglycemia: <70 mg/dL)",
 }
 
+# 顔輪郭（生え際・こめかみ・頬・顎）を時計回りに一周する478点ランドマーク列
 FACE_OVAL_ORDERED_INDICES = [
     10, 338, 297, 332, 284, 251, 389, 356, 454, 323,
     361, 288, 397, 365, 379, 378, 400, 377, 152,
@@ -53,26 +64,71 @@ FACE_OVAL_ORDERED_INDICES = [
 ]
 
 
+def ensure_face_landmarker_task(task_path: Path) -> Path | None:
+    if task_path.exists() and task_path.stat().st_size > 100_000:
+        return task_path
+    try:
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = task_path.with_suffix(".task.tmp")
+        urllib.request.urlretrieve(FACE_LANDMARKER_URL, str(tmp_path))
+        if tmp_path.exists() and tmp_path.stat().st_size > 100_000:
+            tmp_path.replace(task_path)
+            return task_path
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
-# 顔輪郭ポリゴン抽出器（MediaPipe 優先 + YuNet / Haar フォールバック）
+# 顔輪郭ポリゴン抽出器（MediaPipe Tasks API 優先 + Legacy FaceMesh / YuNet / Haar）
 # ---------------------------------------------------------------------------
 class FacePolygonExtractor:
-    def __init__(self, yunet_path: Path | None = None):
-        self.face_mesh = None
+    def __init__(
+        self,
+        task_path: Path | None = DEFAULT_FACE_LANDMARKER_TASK,
+        yunet_path: Path | None = DEFAULT_YUNET_ONNX,
+    ):
+        self.landmarker = None
+        self.legacy_mesh = None
         self.yunet = None
         self.haar = None
+        self.init_error = ""
 
-        if mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+        # 1. MediaPipe Tasks API (FaceLandmarker: mediapipe >= 0.10 / 1.2.x 対応)
+        if mp is not None and mp_python is not None and mp_vision is not None and task_path is not None:
+            resolved_task = ensure_face_landmarker_task(task_path)
+            if resolved_task is not None:
+                try:
+                    base_options = mp_python.BaseOptions(
+                        model_asset_buffer=resolved_task.read_bytes()
+                    )
+                    options = mp_vision.FaceLandmarkerOptions(
+                        base_options=base_options,
+                        running_mode=mp_vision.RunningMode.IMAGE,
+                        num_faces=1,
+                        min_face_detection_confidence=0.35,
+                        min_face_presence_confidence=0.35,
+                    )
+                    self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+                except Exception as e:
+                    self.init_error = str(e)
+                    self.landmarker = None
+            else:
+                self.init_error = "face_landmarker.task の取得に失敗しました"
+
+        # 2. 旧 MediaPipe Solutions API（ローカル旧環境向け互換）
+        if self.landmarker is None and mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
             try:
-                self.face_mesh = mp.solutions.face_mesh.FaceMesh(
+                self.legacy_mesh = mp.solutions.face_mesh.FaceMesh(
                     static_image_mode=True,
                     max_num_faces=1,
                     refine_landmarks=False,
                     min_detection_confidence=0.35,
                 )
             except Exception:
-                self.face_mesh = None
+                self.legacy_mesh = None
 
+        # 3. YuNet フォールバック
         if yunet_path is not None and yunet_path.exists() and hasattr(cv2, "FaceDetectorYN"):
             try:
                 self.yunet = cv2.FaceDetectorYN.create(
@@ -86,6 +142,7 @@ class FacePolygonExtractor:
             except Exception:
                 self.yunet = None
 
+        # 4. Haar Cascade フォールバック
         try:
             cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             if Path(cascade_path).exists():
@@ -96,12 +153,39 @@ class FacePolygonExtractor:
             self.haar = None
 
     @property
+    def is_polygon_active(self) -> bool:
+        return (self.landmarker is not None) or (self.legacy_mesh is not None)
+
+    @property
     def mode_label(self) -> str:
-        if self.face_mesh is not None:
-            return "MP_FaceOval_Polygon"
+        if self.landmarker is not None:
+            return "MP_Tasks_FacePolygon"
+        if self.legacy_mesh is not None:
+            return "MP_Legacy_FacePolygon"
         if self.yunet is not None:
             return "Face_ROI_YuNet"
         return "Face_ROI_Haar"
+
+    def _landmarks_to_polygon_and_bbox(
+        self, lms, orig_w: int, orig_h: int
+    ) -> tuple[bool, np.ndarray | None, tuple[int, int, int, int] | None]:
+        pts = []
+        for idx in FACE_OVAL_ORDERED_INDICES:
+            if idx < len(lms):
+                px = float(lms[idx].x) * orig_w
+                py = float(lms[idx].y) * orig_h
+                pts.append([px, py])
+        if len(pts) < 10:
+            return False, None, None
+
+        poly = np.asarray(pts, dtype=np.float32)
+        x1 = max(0, int(np.floor(poly[:, 0].min())))
+        y1 = max(0, int(np.floor(poly[:, 1].min())))
+        x2 = min(orig_w, int(np.ceil(poly[:, 0].max())))
+        y2 = min(orig_h, int(np.ceil(poly[:, 1].max())))
+        if x2 > x1 + 8 and y2 > y1 + 8:
+            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+        return False, None, None
 
     def extract_polygon_and_bbox(
         self, img_bgr: np.ndarray
@@ -110,41 +194,47 @@ class FacePolygonExtractor:
         if h < 16 or w < 16:
             return False, None, None
 
-        if self.face_mesh is not None:
-            try:
-                max_side = 1024
-                scale = 1.0
-                if max(h, w) > max_side:
-                    scale = max_side / float(max(h, w))
-                    work_bgr = cv2.resize(
-                        img_bgr,
-                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                else:
-                    work_bgr = img_bgr
+        max_side = 1024
+        if max(h, w) > max_side:
+            scale = max_side / float(max(h, w))
+            work_bgr = cv2.resize(
+                img_bgr,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            work_bgr = img_bgr
 
-                rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
-                res = self.face_mesh.process(rgb)
-                if res and res.multi_face_landmarks:
-                    lms = res.multi_face_landmarks[0].landmark
-                    pts = []
-                    for idx in FACE_OVAL_ORDERED_INDICES:
-                        if idx < len(lms):
-                            px = float(lms[idx].x) * w
-                            py = float(lms[idx].y) * h
-                            pts.append([px, py])
-                    if len(pts) >= 10:
-                        poly = np.asarray(pts, dtype=np.float32)
-                        x1 = max(0, int(np.floor(poly[:, 0].min())))
-                        y1 = max(0, int(np.floor(poly[:, 1].min())))
-                        x2 = min(w, int(np.ceil(poly[:, 0].max())))
-                        y2 = min(h, int(np.ceil(poly[:, 1].max())))
-                        if x2 > x1 + 8 and y2 > y1 + 8:
-                            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+        rgb = np.ascontiguousarray(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB))
+
+        # 1. MediaPipe Tasks API (FaceLandmarker)
+        if self.landmarker is not None:
+            try:
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = self.landmarker.detect(mp_image)
+                if res and res.face_landmarks:
+                    ok, poly, bbox = self._landmarks_to_polygon_and_bbox(
+                        res.face_landmarks[0], w, h
+                    )
+                    if ok:
+                        return True, poly, bbox
             except Exception:
                 pass
 
+        # 2. Legacy FaceMesh
+        if self.legacy_mesh is not None:
+            try:
+                res = self.legacy_mesh.process(rgb)
+                if res and res.multi_face_landmarks:
+                    ok, poly, bbox = self._landmarks_to_polygon_and_bbox(
+                        res.multi_face_landmarks[0].landmark, w, h
+                    )
+                    if ok:
+                        return True, poly, bbox
+            except Exception:
+                pass
+
+        # 3. YuNet フォールバック
         if self.yunet is not None:
             try:
                 det_size = 320
@@ -178,12 +268,13 @@ class FacePolygonExtractor:
             except Exception:
                 pass
 
+        # 4. Haar フォールバック
         if self.haar is not None:
             try:
-                max_side = 640
+                max_side_haar = 640
                 scale = 1.0
-                if max(h, w) > max_side:
-                    scale = max_side / float(max(h, w))
+                if max(h, w) > max_side_haar:
+                    scale = max_side_haar / float(max(h, w))
                     det_bgr = cv2.resize(
                         img_bgr,
                         (max(1, int(w * scale)), max(1, int(h * scale))),
@@ -251,7 +342,7 @@ def cut_face_polygon_keep_color(
     bbox: tuple[int, int, int, int],
     bg_gray: int = 128,
     enable_mask: bool = True,
-    pad_ratio: float = 0.06,
+    pad_ratio: float = 0.05,
 ) -> np.ndarray:
     h, w = img_bgr.shape[:2]
     bx, by, bw, bh = bbox
@@ -278,7 +369,7 @@ def cut_face_polygon_keep_color(
         shifted[:, 1] -= float(y1)
         poly_int = np.round(shifted).astype(np.int32).reshape((-1, 1, 2))
         cv2.fillPoly(mask, [poly_int], 1.0)
-        blur_k = max(3, (min(rw, rh) // 64) | 1)
+        blur_k = max(3, (min(rw, rh) // 80) | 1)
         mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
     else:
         center = (rw // 2, int(rh * 0.48))
@@ -308,9 +399,14 @@ def preprocess_face_only_keep_color(
             bbox=bbox,
             bg_gray=128,
             enable_mask=enable_mask,
-            pad_ratio=0.06,
+            pad_ratio=0.05,
         )
-        return True, cut_bgr, extractor.mode_label
+        mode_tag = (
+            extractor.mode_label
+            if poly_pts is not None
+            else ("Face_ROI_YuNet" if extractor.yunet is not None else "Face_ROI_Haar")
+        )
+        return True, cut_bgr, mode_tag
 
     if not allow_fallback:
         return False, img_bgr, "Face_Not_Detected"
@@ -334,7 +430,10 @@ def preprocess_face_only_keep_color(
 
 @st.cache_resource
 def get_extractor() -> FacePolygonExtractor:
-    return FacePolygonExtractor(DEFAULT_YUNET_ONNX)
+    return FacePolygonExtractor(
+        task_path=DEFAULT_FACE_LANDMARKER_TASK,
+        yunet_path=DEFAULT_YUNET_ONNX,
+    )
 
 
 @st.cache_resource
@@ -421,15 +520,17 @@ def stabilize_history(
 # ---------------------------------------------------------------------------
 def main():
     st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
-    st.title("IDDM 血糖値3クラス分類（MediaPipe輪郭ポリゴン・閾値<70/70-299/>=300）")
+    st.title("IDDM 血糖値3クラス分類（MediaPipe Tasks 輪郭ポリゴン版）")
 
     extractor = get_extractor()
     model, device_str, err_msg = load_trained_model(str(MODEL_PATH))
 
     with st.sidebar:
         st.header("推論・前処理設定")
-        mp_status = "MediaPipe有効" if extractor.face_mesh is not None else "フォールバック検出器"
-        st.caption(f"輪郭抽出: `{extractor.mode_label}` ({mp_status}) / Device: `{device_str}`")
+        status_text = "ポリゴン有効" if extractor.is_polygon_active else "フォールバック検出器"
+        st.caption(f"輪郭抽出: `{extractor.mode_label}` ({status_text}) / Device: `{device_str}`")
+        if not extractor.is_polygon_active and extractor.init_error:
+            st.caption(f"詳細: `{extractor.init_error}`")
 
         enable_mask = st.checkbox("顔輪郭ポリゴンで背景を除去（色味保持）", value=True)
         allow_fallback = st.checkbox("顔未検出時も中央枠で判定する（Fallback）", value=False)
