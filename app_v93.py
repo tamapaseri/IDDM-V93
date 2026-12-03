@@ -1,8 +1,8 @@
 ﻿# -*- coding: utf-8 -*-
 """
 IDDM 血糖値3クラス分類 Streamlit アプリ
-- MediaPipe FaceLandmarker (Tasks API) による顔輪郭ポリゴン切り抜き優先
-- YuNet / Haar 輪郭ポリゴンへの自動フォールバック対応
+- MediaPipe ImageSegmenter (face-skin) + FaceLandmarker 輪郭ポリゴンによる高精度顔切り抜き
+- YuNet / Haar / 中央輪郭ポリゴンへの自動フォールバック対応
 - 外周128単色マスク・CLAHEなし・色味保持
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
@@ -36,6 +36,7 @@ BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
 DEFAULT_YUNET_ONNX = BASE_DIR / "face_detection_yunet_2023mar.onnx"
 DEFAULT_FACE_LANDMARKER_TASK = BASE_DIR / "face_landmarker.task"
+DEFAULT_SELFIE_MULTICLASS_MODEL = BASE_DIR / "selfie_multiclass_256x256.tflite"
 
 YUNET_ONNX_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
@@ -45,6 +46,13 @@ FACE_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 )
+SELFIE_MULTICLASS_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
+)
+
+FACE_SKIN_CATEGORY_INDEX = 3
+FACE_SKIN_CONF_THRESHOLD = 0.45
 
 IMAGE_SIZE = 224
 MODEL_NAME = "mobilenetv3_small_100"
@@ -158,12 +166,30 @@ class FaceContourPolygonExtractor:
         self,
         task_path: Path | None = DEFAULT_FACE_LANDMARKER_TASK,
         yunet_path: Path | None = DEFAULT_YUNET_ONNX,
+        segmenter_path: Path | None = DEFAULT_SELFIE_MULTICLASS_MODEL,
     ):
+        self.segmenter = None
         self.landmarker = None
         self.legacy_mesh = None
         self.yunet = None
         self.haar = None
         self.init_error = ""
+
+        # 0. MediaPipe ImageSegmenter (selfie_multiclass -> face-skin)
+        if mp is not None and mp_python is not None and mp_vision is not None and segmenter_path is not None:
+            resolved_seg = ensure_downloaded_file(segmenter_path, SELFIE_MULTICLASS_URL, min_bytes=100_000)
+            if resolved_seg is not None:
+                try:
+                    seg_base = mp_python.BaseOptions(model_asset_buffer=resolved_seg.read_bytes())
+                    seg_opts = mp_vision.ImageSegmenterOptions(
+                        base_options=seg_base,
+                        running_mode=mp_vision.RunningMode.IMAGE,
+                        output_category_mask=False,
+                        output_confidence_masks=True,
+                    )
+                    self.segmenter = mp_vision.ImageSegmenter.create_from_options(seg_opts)
+                except Exception:
+                    self.segmenter = None
 
         # 1. MediaPipe Tasks API (FaceLandmarker)
         if mp is not None and mp_python is not None and mp_vision is not None and task_path is not None:
@@ -226,19 +252,47 @@ class FaceContourPolygonExtractor:
 
     @property
     def is_polygon_active(self) -> bool:
-        return any(x is not None for x in (self.landmarker, self.legacy_mesh, self.yunet, self.haar))
+        return any(
+            x is not None
+            for x in (self.segmenter, self.landmarker, self.legacy_mesh, self.yunet, self.haar)
+        )
 
     @property
     def mode_label(self) -> str:
+        has_seg = self.segmenter is not None
         if self.landmarker is not None:
-            return "MP_FaceLandmarker_Polygon"
+            return "MP_ImageSegmenter+FaceLandmarker" if has_seg else "MP_FaceLandmarker_Polygon"
         if self.legacy_mesh is not None:
-            return "MP_LegacyMesh_Polygon"
+            return "MP_ImageSegmenter+LegacyMesh" if has_seg else "MP_LegacyMesh_Polygon"
         if self.yunet is not None:
-            return "YuNet_Landmark_Polygon"
+            return "MP_ImageSegmenter+YuNet" if has_seg else "YuNet_Landmark_Polygon"
         if self.haar is not None:
-            return "Haar_Contour_Polygon"
+            return "MP_ImageSegmenter+Haar" if has_seg else "Haar_Contour_Polygon"
+        if has_seg:
+            return "MP_ImageSegmenter_FaceSkin"
         return "No_Detector"
+
+    def extract_face_skin_prob_map(self, rgb_work: np.ndarray, orig_w: int, orig_h: int) -> np.ndarray | None:
+        if self.segmenter is None or mp is None:
+            return None
+        try:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_work)
+            res = self.segmenter.segment(mp_image)
+            if not res or not res.confidence_masks:
+                return None
+            masks = res.confidence_masks
+            if len(masks) <= FACE_SKIN_CATEGORY_INDEX:
+                return None
+            prob_small = masks[FACE_SKIN_CATEGORY_INDEX].numpy_view().astype(np.float32)
+            if prob_small.ndim == 3:
+                prob_small = prob_small[:, :, 0]
+            if prob_small.shape[1] != orig_w or prob_small.shape[0] != orig_h:
+                prob_full = cv2.resize(prob_small, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                prob_full = prob_small
+            return np.clip(prob_full, 0.0, 1.0)
+        except Exception:
+            return None
 
     def _expand_polygon_slightly(self, poly: np.ndarray, scale: float = 1.06) -> np.ndarray:
         if len(poly) < 3:
@@ -267,12 +321,12 @@ class FaceContourPolygonExtractor:
             return True, poly, (x1, y1, x2 - x1, y2 - y1)
         return False, None, None
 
-    def extract_polygon_and_bbox(
+    def extract_segmentation_info(
         self, img_bgr: np.ndarray
-    ) -> tuple[bool, np.ndarray | None, tuple[int, int, int, int] | None]:
+    ) -> tuple[bool, np.ndarray | None, tuple[int, int, int, int] | None, np.ndarray | None]:
         h, w = img_bgr.shape[:2]
         if h < 16 or w < 16:
-            return False, None, None
+            return False, None, None, None
 
         max_side = 1024
         if max(h, w) > max_side:
@@ -286,6 +340,7 @@ class FaceContourPolygonExtractor:
             work_bgr = img_bgr
 
         rgb = np.ascontiguousarray(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB))
+        face_skin_prob = self.extract_face_skin_prob_map(rgb, w, h)
 
         # 1. MediaPipe FaceLandmarker
         if self.landmarker is not None:
@@ -295,7 +350,7 @@ class FaceContourPolygonExtractor:
                 if res and res.face_landmarks:
                     ok, poly, bbox = self._landmarks_to_polygon_and_bbox(res.face_landmarks[0], w, h)
                     if ok:
-                        return True, poly, bbox
+                        return True, poly, bbox, face_skin_prob
             except Exception:
                 pass
 
@@ -308,7 +363,7 @@ class FaceContourPolygonExtractor:
                         res.multi_face_landmarks[0].landmark, w, h
                     )
                     if ok:
-                        return True, poly, bbox
+                        return True, poly, bbox, face_skin_prob
             except Exception:
                 pass
 
@@ -353,7 +408,7 @@ class FaceContourPolygonExtractor:
                         x2 = min(w, int(np.ceil(poly[:, 0].max())))
                         y2 = min(h, int(np.ceil(poly[:, 1].max())))
                         if x2 > x1 + 8 and y2 > y1 + 8:
-                            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+                            return True, poly, (x1, y1, x2 - x1, y2 - y1), face_skin_prob
             except Exception:
                 pass
 
@@ -394,11 +449,27 @@ class FaceContourPolygonExtractor:
                         x2 = min(w, int(np.ceil(poly[:, 0].max())))
                         y2 = min(h, int(np.ceil(poly[:, 1].max())))
                         if x2 > x1 + 8 and y2 > y1 + 8:
-                            return True, poly, (x1, y1, x2 - x1, y2 - y1)
+                            return True, poly, (x1, y1, x2 - x1, y2 - y1), face_skin_prob
             except Exception:
                 pass
 
-        return False, None, None
+        # 5. ImageSegmenter の face-skin 領域のみ検出できた場合のフォールバック
+        if face_skin_prob is not None:
+            skin_bin = (face_skin_prob >= FACE_SKIN_CONF_THRESHOLD).astype(np.uint8)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            skin_bin = cv2.morphologyEx(skin_bin, cv2.MORPH_CLOSE, kernel)
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(skin_bin, connectivity=8)
+            if num_labels > 1:
+                best_idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+                area = int(stats[best_idx, cv2.CC_STAT_AREA])
+                if area >= max(64, int(w * h * 0.01)):
+                    x1 = int(stats[best_idx, cv2.CC_STAT_LEFT])
+                    y1 = int(stats[best_idx, cv2.CC_STAT_TOP])
+                    bw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+                    return True, None, (x1, y1, bw, bh), face_skin_prob
+
+        return False, None, None, None
 
 
 class Unified3ClassModel(nn.Module):
@@ -432,6 +503,8 @@ def cut_face_polygon_keep_color(
     img_bgr: np.ndarray,
     poly_pts: np.ndarray | None,
     bbox: tuple[int, int, int, int],
+    face_skin_prob: np.ndarray | None = None,
+    use_segmenter: bool = True,
     bg_gray: int = 128,
     enable_mask: bool = True,
     pad_ratio: float = 0.06,
@@ -453,22 +526,43 @@ def cut_face_polygon_keep_color(
         return roi
 
     rh, rw = roi.shape[:2]
-    mask = np.zeros((rh, rw), dtype=np.float32)
+    poly_mask = np.zeros((rh, rw), dtype=np.float32)
 
     if poly_pts is not None and len(poly_pts) >= 3:
         shifted = poly_pts.copy()
         shifted[:, 0] -= float(x1)
         shifted[:, 1] -= float(y1)
         poly_int = np.round(shifted).astype(np.int32).reshape((-1, 1, 2))
-        cv2.fillPoly(mask, [poly_int], 1.0)
-        blur_k = max(3, (min(rw, rh) // 80) | 1)
-        mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
+        cv2.fillPoly(poly_mask, [poly_int], 1.0)
     else:
         fb_poly = build_fallback_contour_polygon((0, 0, rw, rh), None)
         poly_int = np.round(fb_poly).astype(np.int32).reshape((-1, 1, 2))
-        cv2.fillPoly(mask, [poly_int], 1.0)
-        blur_k = max(3, (min(rw, rh) // 80) | 1)
-        mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
+        cv2.fillPoly(poly_mask, [poly_int], 1.0)
+
+    if use_segmenter and face_skin_prob is not None:
+        skin_roi = face_skin_prob[y1:y2, x1:x2]
+        if skin_roi.shape == (rh, rw):
+            # ポリゴンをわずかに広げて許容範囲を作り、face-skin 確度と組み合わせる（目・口・眉など内部特徴は保持）
+            dil_k = max(5, (min(rw, rh) // 24) | 1)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
+            allowed_poly = cv2.dilate((poly_mask > 0.5).astype(np.uint8), kernel, iterations=1).astype(np.float32)
+
+            # 内部特徴（目・口・眉など）の穴埋めのためクロージング
+            close_k = max(7, (min(rw, rh) // 18) | 1)
+            close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
+            skin_soft = np.clip((skin_roi - 0.25) / 0.50, 0.0, 1.0)
+            skin_closed = cv2.morphologyEx((skin_soft >= 0.40).astype(np.float32), cv2.MORPH_CLOSE, close_kernel)
+            combined_skin = np.maximum(skin_soft, skin_closed * 0.85)
+
+            # ポリゴン外は完全に抑制しつつ、ポリゴン内は顔輪郭と顔肌セグメンテーションを融合
+            mask = np.minimum(allowed_poly, np.maximum(poly_mask * 0.45, combined_skin))
+        else:
+            mask = poly_mask
+    else:
+        mask = poly_mask
+
+    blur_k = max(3, (min(rw, rh) // 80) | 1)
+    mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
 
     mask_3ch = mask[:, :, np.newaxis]
     bg = np.full_like(roi, bg_gray, dtype=np.uint8)
@@ -480,15 +574,18 @@ def preprocess_face_only_keep_color(
     img_bgr: np.ndarray,
     extractor: FaceContourPolygonExtractor,
     enable_mask: bool = True,
+    use_segmenter: bool = True,
     allow_fallback: bool = False,
 ) -> tuple[bool, np.ndarray, str]:
     h, w = img_bgr.shape[:2]
-    found, poly_pts, bbox = extractor.extract_polygon_and_bbox(img_bgr)
+    found, poly_pts, bbox, face_skin_prob = extractor.extract_segmentation_info(img_bgr)
     if found and bbox is not None:
         cut_bgr = cut_face_polygon_keep_color(
             img_bgr,
             poly_pts=poly_pts,
             bbox=bbox,
+            face_skin_prob=face_skin_prob,
+            use_segmenter=use_segmenter,
             bg_gray=128,
             enable_mask=enable_mask,
             pad_ratio=0.06,
@@ -510,6 +607,8 @@ def preprocess_face_only_keep_color(
         img_bgr,
         poly_pts=fb_poly,
         bbox=fb_bbox,
+        face_skin_prob=face_skin_prob,
+        use_segmenter=use_segmenter,
         bg_gray=128,
         enable_mask=enable_mask,
         pad_ratio=0.0,
@@ -522,6 +621,7 @@ def get_extractor() -> FaceContourPolygonExtractor:
     return FaceContourPolygonExtractor(
         task_path=DEFAULT_FACE_LANDMARKER_TASK,
         yunet_path=DEFAULT_YUNET_ONNX,
+        segmenter_path=DEFAULT_SELFIE_MULTICLASS_MODEL,
     )
 
 
@@ -606,19 +706,20 @@ def stabilize_history(
 
 def main():
     st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
-    st.title("IDDM 血糖値3クラス分類（FaceLandmarker 輪郭ポリゴン版）")
+    st.title("IDDM 血糖値3クラス分類（ImageSegmenter + FaceLandmarker 輪郭版）")
 
     extractor = get_extractor()
     model, device_str, err_msg = load_trained_model(str(MODEL_PATH))
 
     with st.sidebar:
         st.header("推論・前処理設定")
-        status_text = "ポリゴン有効" if extractor.is_polygon_active else "検出器未初期化"
+        status_text = "セグメンタ有効" if extractor.is_polygon_active else "検出器未初期化"
         st.caption(f"輪郭抽出: `{extractor.mode_label}` ({status_text}) / Device: `{device_str}`")
         if extractor.landmarker is None and extractor.init_error:
             st.caption(f"FaceLandmarker詳細: `{extractor.init_error}`")
 
-        enable_mask = st.checkbox("顔輪郭ポリゴンで背景を除去（色味保持）", value=True)
+        enable_mask = st.checkbox("顔輪郭マスクで背景を除去（色味保持）", value=True)
+        use_segmenter = st.checkbox("ImageSegmenter (face-skin) マスクを併用", value=True)
         allow_fallback = st.checkbox("顔未検出時も中央枠で判定する（Fallback）", value=False)
         show_roi_preview = st.checkbox("前処理後の切り出し画像を表示", value=True)
 
@@ -676,6 +777,7 @@ def main():
                 img_bgr,
                 extractor=extractor,
                 enable_mask=enable_mask,
+                use_segmenter=use_segmenter,
                 allow_fallback=allow_fallback,
             )
             if not face_ok:
