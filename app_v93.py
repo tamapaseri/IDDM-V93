@@ -1,6 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM 血糖値3クラス分類 Streamlit アプリ
+IDDM 血糖値3クラス分類 Streamlit アプリ（切り抜き縮小・Boost初期値均等化版）
 - MediaPipe FaceLandmarker (Tasks API) による顔輪郭ポリゴン切り抜き優先
 - YuNet / Haar 輪郭ポリゴンへの自動フォールバック対応
 - 外周128単色マスク・CLAHEなし・色味保持
@@ -29,9 +29,6 @@ except Exception:
     mp_python = None
     mp_vision = None
 
-# ---------------------------------------------------------------------------
-# パス・定数設定
-# ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
 DEFAULT_YUNET_ONNX = BASE_DIR / "face_detection_yunet_2023mar.onnx"
@@ -46,14 +43,15 @@ FACE_LANDMARKER_URL = (
     "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 )
 
+POLYGON_SCALE = 1.01
+CROP_PAD_RATIO = 0.02
+
 IMAGE_SIZE = 224
 MODEL_NAME = "mobilenetv3_small_100"
 NUM_CLASSES = 3
 
-DEFAULT_TEMPERATURE = 1.35
-DEFAULT_BOOSTS = (1.60, 0.65, 1.40)
-CONFIDENCE_MARGIN_THRESHOLD = 0.25
-HISTORY_WINDOW_SIZE = 5
+DEFAULT_TEMPERATURE = 1.20
+DEFAULT_BOOSTS = (1.00, 1.00, 1.00)
 
 CLASS_NAMES = {
     0: "正常範囲 (Normal: 70-299 mg/dL)",
@@ -108,46 +106,46 @@ def build_fallback_contour_polygon(
         center = np.array([axis_x, axis_y], dtype=np.float32)
 
         vert_span = max(float(np.linalg.norm(mouth_mid - eye_mid)), h * 0.32)
-        forehead_top = center - v_y * (vert_span * 1.24)
-        chin_tip = center + v_y * (vert_span * 1.40)
+        forehead_top = center - v_y * (vert_span * 1.12)
+        chin_tip = center + v_y * (vert_span * 1.28)
 
-        half_w_cheek = max(w * 0.50, eye_dist * 1.02)
-        half_w_temple = max(w * 0.46, eye_dist * 0.94)
-        half_w_jaw = max(w * 0.34, float(np.linalg.norm(lm - rm)) * 0.80)
+        half_w_cheek = max(w * 0.46, eye_dist * 0.96)
+        half_w_temple = max(w * 0.42, eye_dist * 0.88)
+        half_w_jaw = max(w * 0.31, float(np.linalg.norm(lm - rm)) * 0.74)
 
-        cheek_y_offset = float(np.dot(nose - center, v_y)) + vert_span * 0.12
-        jaw_y_offset = float(np.dot(mouth_mid - center, v_y)) + vert_span * 0.48
-        temple_y_offset = -vert_span * 0.58
+        cheek_y_offset = float(np.dot(nose - center, v_y)) + vert_span * 0.10
+        jaw_y_offset = float(np.dot(mouth_mid - center, v_y)) + vert_span * 0.42
+        temple_y_offset = -vert_span * 0.52
 
         pts = [
-            forehead_top - u_x * (half_w_temple * 0.38),
+            forehead_top - u_x * (half_w_temple * 0.36),
             forehead_top,
-            forehead_top + u_x * (half_w_temple * 0.38),
+            forehead_top + u_x * (half_w_temple * 0.36),
             center + v_y * temple_y_offset + u_x * half_w_temple,
             center + v_y * cheek_y_offset + u_x * half_w_cheek,
             center + v_y * jaw_y_offset + u_x * half_w_jaw,
-            chin_tip + u_x * (half_w_jaw * 0.35),
+            chin_tip + u_x * (half_w_jaw * 0.32),
             chin_tip,
-            chin_tip - u_x * (half_w_jaw * 0.35),
+            chin_tip - u_x * (half_w_jaw * 0.32),
             center + v_y * jaw_y_offset - u_x * half_w_jaw,
             center + v_y * cheek_y_offset - u_x * half_w_cheek,
             center + v_y * temple_y_offset - u_x * half_w_temple,
         ]
         return np.asarray(pts, dtype=np.float32)
 
-    rx = w * 0.48
-    ry = h * 0.52
+    rx = w * 0.44
+    ry = h * 0.48
     return np.asarray(
         [
-            [cx - rx * 0.35, cy - ry * 0.98],
-            [cx + rx * 0.35, cy - ry * 0.98],
-            [cx + rx * 0.96, cy - ry * 0.35],
-            [cx + rx * 0.98, cy + ry * 0.25],
-            [cx + rx * 0.52, cy + ry * 0.88],
-            [cx, cy + ry * 1.00],
-            [cx - rx * 0.52, cy + ry * 0.88],
-            [cx - rx * 0.98, cy + ry * 0.25],
-            [cx - rx * 0.96, cy - ry * 0.35],
+            [cx - rx * 0.34, cy - ry * 0.92],
+            [cx + rx * 0.34, cy - ry * 0.92],
+            [cx + rx * 0.90, cy - ry * 0.32],
+            [cx + rx * 0.92, cy + ry * 0.22],
+            [cx + rx * 0.48, cy + ry * 0.82],
+            [cx, cy + ry * 0.94],
+            [cx - rx * 0.48, cy + ry * 0.82],
+            [cx - rx * 0.92, cy + ry * 0.22],
+            [cx - rx * 0.90, cy - ry * 0.32],
         ],
         dtype=np.float32,
     )
@@ -158,14 +156,15 @@ class FaceContourPolygonExtractor:
         self,
         task_path: Path | None = DEFAULT_FACE_LANDMARKER_TASK,
         yunet_path: Path | None = DEFAULT_YUNET_ONNX,
+        polygon_scale: float = POLYGON_SCALE,
     ):
         self.landmarker = None
         self.legacy_mesh = None
         self.yunet = None
         self.haar = None
         self.init_error = ""
+        self.polygon_scale = polygon_scale
 
-        # 1. MediaPipe Tasks API (FaceLandmarker)
         if mp is not None and mp_python is not None and mp_vision is not None and task_path is not None:
             resolved_task = ensure_downloaded_file(task_path, FACE_LANDMARKER_URL, min_bytes=100_000)
             if resolved_task is not None:
@@ -187,7 +186,6 @@ class FaceContourPolygonExtractor:
             else:
                 self.init_error = "face_landmarker.task の取得に失敗しました"
 
-        # 2. 旧 MediaPipe Solutions API（互換用）
         if self.landmarker is None and mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
             try:
                 self.legacy_mesh = mp.solutions.face_mesh.FaceMesh(
@@ -199,7 +197,6 @@ class FaceContourPolygonExtractor:
             except Exception:
                 self.legacy_mesh = None
 
-        # 3. YuNet フォールバック
         resolved_yunet = ensure_downloaded_file(yunet_path, YUNET_ONNX_URL, min_bytes=10_000) if yunet_path is not None else None
         if resolved_yunet is not None and hasattr(cv2, "FaceDetectorYN"):
             try:
@@ -214,7 +211,6 @@ class FaceContourPolygonExtractor:
             except Exception:
                 self.yunet = None
 
-        # 4. Haar フォールバック
         try:
             cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
             if Path(cascade_path).exists():
@@ -240,11 +236,12 @@ class FaceContourPolygonExtractor:
             return "Haar_Contour_Polygon"
         return "No_Detector"
 
-    def _expand_polygon_slightly(self, poly: np.ndarray, scale: float = 1.06) -> np.ndarray:
+    def _scale_polygon(self, poly: np.ndarray, scale: float | None = None) -> np.ndarray:
         if len(poly) < 3:
             return poly
+        s = self.polygon_scale if scale is None else scale
         center = poly.mean(axis=0, keepdims=True)
-        return center + (poly - center) * scale
+        return center + (poly - center) * s
 
     def _landmarks_to_polygon_and_bbox(
         self, lms, orig_w: int, orig_h: int
@@ -258,7 +255,7 @@ class FaceContourPolygonExtractor:
         if len(pts) < 10:
             return False, None, None
 
-        poly = self._expand_polygon_slightly(np.asarray(pts, dtype=np.float32), scale=1.06)
+        poly = self._scale_polygon(np.asarray(pts, dtype=np.float32), scale=self.polygon_scale)
         x1 = max(0, int(np.floor(poly[:, 0].min())))
         y1 = max(0, int(np.floor(poly[:, 1].min())))
         x2 = min(orig_w, int(np.ceil(poly[:, 0].max())))
@@ -287,7 +284,6 @@ class FaceContourPolygonExtractor:
 
         rgb = np.ascontiguousarray(cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB))
 
-        # 1. MediaPipe FaceLandmarker
         if self.landmarker is not None:
             try:
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -299,7 +295,6 @@ class FaceContourPolygonExtractor:
             except Exception:
                 pass
 
-        # 2. 旧 MediaPipe FaceMesh
         if self.legacy_mesh is not None:
             try:
                 res = self.legacy_mesh.process(rgb)
@@ -312,7 +307,6 @@ class FaceContourPolygonExtractor:
             except Exception:
                 pass
 
-        # 3. YuNet フォールバック
         if self.yunet is not None:
             try:
                 det_size = 320
@@ -357,7 +351,6 @@ class FaceContourPolygonExtractor:
             except Exception:
                 pass
 
-        # 4. Haar フォールバック
         if self.haar is not None:
             try:
                 max_side_haar = 640
@@ -406,11 +399,11 @@ class Unified3ClassModel(nn.Module):
         super().__init__()
         self.backbone = timm.create_model(MODEL_NAME, pretrained=False, num_classes=0)
         self.classifier = nn.Sequential(
-            nn.Dropout(0.35),
-            nn.Linear(feat_dim, 128),
-            nn.ReLU(inplace=True),
             nn.Dropout(0.45),
-            nn.Linear(128, num_classes),
+            nn.Linear(feat_dim, 96),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.55),
+            nn.Linear(96, num_classes),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -434,7 +427,7 @@ def cut_face_polygon_keep_color(
     bbox: tuple[int, int, int, int],
     bg_gray: int = 128,
     enable_mask: bool = True,
-    pad_ratio: float = 0.06,
+    pad_ratio: float = CROP_PAD_RATIO,
 ) -> np.ndarray:
     h, w = img_bgr.shape[:2]
     bx, by, bw, bh = bbox
@@ -461,13 +454,13 @@ def cut_face_polygon_keep_color(
         shifted[:, 1] -= float(y1)
         poly_int = np.round(shifted).astype(np.int32).reshape((-1, 1, 2))
         cv2.fillPoly(mask, [poly_int], 1.0)
-        blur_k = max(3, (min(rw, rh) // 80) | 1)
+        blur_k = max(3, (min(rw, rh) // 100) | 1)
         mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
     else:
         fb_poly = build_fallback_contour_polygon((0, 0, rw, rh), None)
         poly_int = np.round(fb_poly).astype(np.int32).reshape((-1, 1, 2))
         cv2.fillPoly(mask, [poly_int], 1.0)
-        blur_k = max(3, (min(rw, rh) // 80) | 1)
+        blur_k = max(3, (min(rw, rh) // 100) | 1)
         mask = cv2.GaussianBlur(mask, (blur_k, blur_k), 0)
 
     mask_3ch = mask[:, :, np.newaxis]
@@ -491,15 +484,15 @@ def preprocess_face_only_keep_color(
             bbox=bbox,
             bg_gray=128,
             enable_mask=enable_mask,
-            pad_ratio=0.06,
+            pad_ratio=CROP_PAD_RATIO,
         )
         return True, cut_bgr, extractor.mode_label
 
     if not allow_fallback:
         return False, img_bgr, "Face_Not_Detected"
 
-    box_w = int(w * 0.65)
-    box_h = int(h * 0.72)
+    box_w = int(w * 0.62)
+    box_h = int(h * 0.68)
     x1 = max(0, (w - box_w) // 2)
     y1 = max(0, int(h * 0.46) - box_h // 2)
     x2 = min(w, x1 + box_w)
@@ -522,6 +515,7 @@ def get_extractor() -> FaceContourPolygonExtractor:
     return FaceContourPolygonExtractor(
         task_path=DEFAULT_FACE_LANDMARKER_TASK,
         yunet_path=DEFAULT_YUNET_ONNX,
+        polygon_scale=POLYGON_SCALE,
     )
 
 
@@ -581,29 +575,6 @@ def calibrate_probs(
     return raw_probs.astype(np.float32), cal.astype(np.float32)
 
 
-def stabilize_history(
-    raw_id: int,
-    cal_probs: np.ndarray,
-    last_stable_id: int | None,
-    recent_history: list[int],
-) -> tuple[int, float, int | None, list[int]]:
-    stable_id = raw_id
-    if last_stable_id is not None and raw_id != last_stable_id:
-        sorted_p = np.sort(cal_probs)
-        margin = float(sorted_p[-1] - sorted_p[-2])
-        if margin < CONFIDENCE_MARGIN_THRESHOLD:
-            stable_id = last_stable_id
-
-    updated_hist = list(recent_history)
-    updated_hist.append(stable_id)
-    if len(updated_hist) > HISTORY_WINDOW_SIZE:
-        updated_hist.pop(0)
-
-    final_id = int(np.bincount(updated_hist).argmax())
-    final_conf = float(cal_probs[final_id])
-    return final_id, final_conf, final_id, updated_hist
-
-
 def main():
     st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
     st.title("IDDM 血糖値3クラス分類（FaceLandmarker 輪郭ポリゴン版）")
@@ -615,6 +586,7 @@ def main():
         st.header("推論・前処理設定")
         status_text = "ポリゴン有効" if extractor.is_polygon_active else "検出器未初期化"
         st.caption(f"輪郭抽出: `{extractor.mode_label}` ({status_text}) / Device: `{device_str}`")
+        st.caption(f"切り抜き設定: `scale={POLYGON_SCALE:.2f}, pad={CROP_PAD_RATIO:.2f}`")
         if extractor.landmarker is None and extractor.init_error:
             st.caption(f"FaceLandmarker詳細: `{extractor.init_error}`")
 
@@ -629,22 +601,12 @@ def main():
         boost_hyper = st.slider("高血糖 (1) Boost", min_value=0.1, max_value=3.0, value=DEFAULT_BOOSTS[1], step=0.05)
         boost_hypo = st.slider("低血糖 (2) Boost", min_value=0.1, max_value=3.0, value=DEFAULT_BOOSTS[2], step=0.05)
 
-        if st.button("判定履歴をリセット"):
-            st.session_state["last_stable_id"] = None
-            st.session_state["recent_history"] = []
-            st.rerun()
-
     if err_msg or model is None:
         st.error(err_msg or "モデルの読み込みに失敗しました。")
         return
 
-    if "last_stable_id" not in st.session_state:
-        st.session_state["last_stable_id"] = None
-    if "recent_history" not in st.session_state:
-        st.session_state["recent_history"] = []
-
     uploaded_files = st.file_uploader(
-        "顔画像をアップロード（複数枚対応）",
+        "顔画像をアップロード（複数枚対応・各画像独立判定）",
         type=["jpg", "jpeg", "png", "bmp", "webp"],
         accept_multiple_files=True,
     )
@@ -655,9 +617,6 @@ def main():
 
     class_boosts = (boost_norm, boost_hyper, boost_hypo)
     device = torch.device(device_str)
-    last_stable_id = st.session_state["last_stable_id"]
-    recent_history = list(st.session_state["recent_history"])
-
     valid_cnt = 0
     skip_cnt = 0
 
@@ -687,14 +646,8 @@ def main():
             tensor = to_tensor(processed_bgr, device)
             logits = model(tensor)
             raw_p, cal_p = calibrate_probs(logits, temp, class_boosts)
-            raw_id = int(np.argmax(cal_p))
-
-            final_id, final_conf, last_stable_id, recent_history = stabilize_history(
-                raw_id=raw_id,
-                cal_probs=cal_p,
-                last_stable_id=last_stable_id,
-                recent_history=recent_history,
-            )
+            pred_id = int(np.argmax(cal_p))
+            pred_conf = float(cal_p[pred_id])
 
             col1, col2 = st.columns([1, 2])
             with col1:
@@ -706,7 +659,7 @@ def main():
                     st.image(orig_rgb, caption="元画像", width="stretch")
 
             with col2:
-                st.markdown(f"**判定結果**: `{CLASS_NAMES[final_id]}`（確度: `{final_conf:.2f}` / 履歴: `{recent_history}`）")
+                st.markdown(f"**判定結果**: `{CLASS_NAMES[pred_id]}`（確度: `{pred_conf:.2f}`）")
                 st.caption(f"検出モード: `{mode_str}`")
                 st.write(
                     f"補正前確率 — 正常: `{raw_p[0]:.2f}` / 高血糖: `{raw_p[1]:.2f}` / 低血糖: `{raw_p[2]:.2f}`"
@@ -714,9 +667,6 @@ def main():
                 st.write(
                     f"補正後確率 — 正常: `{cal_p[0]:.2f}` / 高血糖: `{cal_p[1]:.2f}` / 低血糖: `{cal_p[2]:.2f}`"
                 )
-
-    st.session_state["last_stable_id"] = last_stable_id
-    st.session_state["recent_history"] = recent_history
 
     st.markdown("---")
     st.caption(f"集計: 有効判定 {valid_cnt} 枚 / 顔未検出スキップ {skip_cnt} 枚")
