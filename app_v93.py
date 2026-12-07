@@ -1,14 +1,15 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM 血糖値3クラス分類 Streamlit アプリ（切り抜き縮小・Boost初期値均等化版）
+IDDM V93 血糖状態推定アプリ（Streamlit / 輪郭縮小・独立判定・モデル自動判別版）
 - MediaPipe FaceLandmarker (Tasks API) による顔輪郭ポリゴン切り抜き優先
 - YuNet / Haar 輪郭ポリゴンへの自動フォールバック対応
-- 外周128単色マスク・CLAHEなし・色味保持
+- 静止画・フォルダ一括・カメラ入力すべてで独立判定（履歴引きずりなし）
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
 
 import io
 from pathlib import Path
+import time
 import urllib.request
 
 import cv2
@@ -30,7 +31,7 @@ except Exception:
     mp_vision = None
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
+DEFAULT_MODEL_PATH = BASE_DIR / "results_v86_class" / "mobilenetv3_v86_classification_best.pth"
 DEFAULT_YUNET_ONNX = BASE_DIR / "face_detection_yunet_2023mar.onnx"
 DEFAULT_FACE_LANDMARKER_TASK = BASE_DIR / "face_landmarker.task"
 
@@ -46,17 +47,20 @@ FACE_LANDMARKER_URL = (
 POLYGON_SCALE = 1.01
 CROP_PAD_RATIO = 0.02
 
-IMAGE_SIZE = 224
-MODEL_NAME = "mobilenetv3_small_100"
+DEFAULT_IMAGE_SIZE = 224
+DEFAULT_MODEL_NAME = "mobilenetv3_large_100"
 NUM_CLASSES = 3
-
-DEFAULT_TEMPERATURE = 1.20
-DEFAULT_BOOSTS = (1.00, 1.00, 1.00)
 
 CLASS_NAMES = {
     0: "正常範囲 (Normal: 70-299 mg/dL)",
     1: "高血糖 (Hyperglycemia: >=300 mg/dL)",
     2: "低血糖 (Hypoglycemia: <70 mg/dL)",
+}
+
+CLASS_SHORT_LABELS = {
+    0: "正常",
+    1: "高血糖",
+    2: "低血糖",
 }
 
 FACE_OVAL_ORDERED_INDICES = [
@@ -162,7 +166,6 @@ class FaceContourPolygonExtractor:
         self.legacy_mesh = None
         self.yunet = None
         self.haar = None
-        self.init_error = ""
         self.polygon_scale = polygon_scale
 
         if mp is not None and mp_python is not None and mp_vision is not None and task_path is not None:
@@ -180,11 +183,8 @@ class FaceContourPolygonExtractor:
                         min_face_presence_confidence=0.35,
                     )
                     self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
-                except Exception as e:
-                    self.init_error = str(e)
+                except Exception:
                     self.landmarker = None
-            else:
-                self.init_error = "face_landmarker.task の取得に失敗しました"
 
         if self.landmarker is None and mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
             try:
@@ -219,10 +219,6 @@ class FaceContourPolygonExtractor:
                     self.haar = hc
         except Exception:
             self.haar = None
-
-    @property
-    def is_polygon_active(self) -> bool:
-        return any(x is not None for x in (self.landmarker, self.legacy_mesh, self.yunet, self.haar))
 
     @property
     def mode_label(self) -> str:
@@ -394,30 +390,84 @@ class FaceContourPolygonExtractor:
         return False, None, None
 
 
+@st.cache_resource
+def get_face_extractor() -> FaceContourPolygonExtractor:
+    return FaceContourPolygonExtractor(
+        task_path=DEFAULT_FACE_LANDMARKER_TASK,
+        yunet_path=DEFAULT_YUNET_ONNX,
+        polygon_scale=POLYGON_SCALE,
+    )
+
+
 class Unified3ClassModel(nn.Module):
-    def __init__(self, feat_dim: int, num_classes: int = NUM_CLASSES):
+    def __init__(
+        self,
+        model_name: str = DEFAULT_MODEL_NAME,
+        num_classes: int = NUM_CLASSES,
+        img_size: int = DEFAULT_IMAGE_SIZE,
+        hidden_dim: int = 128,
+    ):
         super().__init__()
-        self.backbone = timm.create_model(MODEL_NAME, pretrained=False, num_classes=0)
+        self.backbone = timm.create_model(model_name, pretrained=False, num_classes=0)
+        with torch.no_grad():
+            feat_dim = self.backbone(torch.randn(1, 3, img_size, img_size)).shape[1]
         self.classifier = nn.Sequential(
             nn.Dropout(0.45),
-            nn.Linear(feat_dim, 96),
+            nn.Linear(feat_dim, hidden_dim),
             nn.ReLU(inplace=True),
             nn.Dropout(0.55),
-            nn.Linear(96, num_classes),
+            nn.Linear(hidden_dim, num_classes),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.classifier(self.backbone(x))
 
 
-def decode_uploaded_image_bgr(file_bytes: bytes) -> np.ndarray | None:
+@st.cache_resource
+def load_trained_model(
+    model_path_str: str,
+) -> tuple[Unified3ClassModel | None, str, str, str, int]:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    p = Path(model_path_str)
+    if not p.exists():
+        return None, str(device), f"モデル重みが見つかりません: {p}", "", DEFAULT_IMAGE_SIZE
+
     try:
-        with Image.open(io.BytesIO(file_bytes)) as pil_img:
+        checkpoint = torch.load(p, map_location=device)
+        if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+            state_dict = checkpoint["state_dict"]
+            model_name = checkpoint.get("model_name", DEFAULT_MODEL_NAME)
+            img_size = int(checkpoint.get("img_size", DEFAULT_IMAGE_SIZE))
+        else:
+            state_dict = checkpoint
+            model_name = "mobilenetv3_small_100"
+            img_size = DEFAULT_IMAGE_SIZE
+
+        hidden_dim = 128
+        if "classifier.1.weight" in state_dict:
+            hidden_dim = int(state_dict["classifier.1.weight"].shape[0])
+
+        model = Unified3ClassModel(
+            model_name=model_name,
+            num_classes=NUM_CLASSES,
+            img_size=img_size,
+            hidden_dim=hidden_dim,
+        ).to(device)
+        model.load_state_dict(state_dict, strict=False)
+        model.eval()
+        return model, str(device), "", model_name, img_size
+    except Exception as e:
+        return None, str(device), f"モデル読み込みエラー: {e}", "", DEFAULT_IMAGE_SIZE
+
+
+def decode_bytes_to_bgr_exif(raw_bytes: bytes) -> np.ndarray | None:
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as pil_img:
             transposed = ImageOps.exif_transpose(pil_img)
             rgb = np.array(transposed.convert("RGB"))
             return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     except Exception:
-        arr = np.frombuffer(file_bytes, dtype=np.uint8)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
         return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
@@ -473,86 +523,31 @@ def preprocess_face_only_keep_color(
     img_bgr: np.ndarray,
     extractor: FaceContourPolygonExtractor,
     enable_mask: bool = True,
-    allow_fallback: bool = False,
 ) -> tuple[bool, np.ndarray, str]:
-    h, w = img_bgr.shape[:2]
     found, poly_pts, bbox = extractor.extract_polygon_and_bbox(img_bgr)
-    if found and bbox is not None:
-        cut_bgr = cut_face_polygon_keep_color(
-            img_bgr,
-            poly_pts=poly_pts,
-            bbox=bbox,
-            bg_gray=128,
-            enable_mask=enable_mask,
-            pad_ratio=CROP_PAD_RATIO,
-        )
-        return True, cut_bgr, extractor.mode_label
-
-    if not allow_fallback:
+    if not found or bbox is None:
         return False, img_bgr, "Face_Not_Detected"
 
-    box_w = int(w * 0.62)
-    box_h = int(h * 0.68)
-    x1 = max(0, (w - box_w) // 2)
-    y1 = max(0, int(h * 0.46) - box_h // 2)
-    x2 = min(w, x1 + box_w)
-    y2 = min(h, y1 + box_h)
-    fb_bbox = (x1, y1, max(1, x2 - x1), max(1, y2 - y1))
-    fb_poly = build_fallback_contour_polygon(fb_bbox, None)
     cut_bgr = cut_face_polygon_keep_color(
         img_bgr,
-        poly_pts=fb_poly,
-        bbox=fb_bbox,
+        poly_pts=poly_pts,
+        bbox=bbox,
         bg_gray=128,
         enable_mask=enable_mask,
-        pad_ratio=0.0,
+        pad_ratio=CROP_PAD_RATIO,
     )
-    return True, cut_bgr, "Fallback_Contour_Polygon"
+    return True, cut_bgr, extractor.mode_label
 
 
-@st.cache_resource
-def get_extractor() -> FaceContourPolygonExtractor:
-    return FaceContourPolygonExtractor(
-        task_path=DEFAULT_FACE_LANDMARKER_TASK,
-        yunet_path=DEFAULT_YUNET_ONNX,
-        polygon_scale=POLYGON_SCALE,
-    )
-
-
-@st.cache_resource
-def load_trained_model(model_path_str: str) -> tuple[Unified3ClassModel | None, str, str]:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    p = Path(model_path_str)
-    if not p.exists():
-        return None, str(device), f"モデル重みが見つかりません: {p}"
-
-    temp_backbone = timm.create_model(MODEL_NAME, pretrained=False, num_classes=0)
-    with torch.no_grad():
-        feat_dim = temp_backbone(torch.randn(1, 3, IMAGE_SIZE, IMAGE_SIZE)).shape[1]
-
-    model = Unified3ClassModel(feat_dim=feat_dim, num_classes=NUM_CLASSES).to(device)
-    checkpoint = torch.load(p, map_location=device)
-    state_dict = (
-        checkpoint["state_dict"]
-        if isinstance(checkpoint, dict) and "state_dict" in checkpoint
-        else checkpoint
-    )
-    model.load_state_dict(state_dict, strict=False)
-    model.eval()
-    return model, str(device), ""
-
-
-def to_tensor(processed_bgr: np.ndarray, device: torch.device) -> torch.Tensor:
+def to_tensor(processed_bgr: np.ndarray, device_str: str, img_size: int) -> torch.Tensor:
     img_rgb = cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB)
-    img_resized = cv2.resize(
-        img_rgb, (IMAGE_SIZE, IMAGE_SIZE), interpolation=cv2.INTER_LINEAR
-    )
+    img_resized = cv2.resize(img_rgb, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
     tensor = (
         torch.from_numpy(np.ascontiguousarray(img_resized.transpose((2, 0, 1))))
         .float()
         .mul_(1.0 / 255.0)
     )
-    return tensor.unsqueeze(0).to(device)
+    return tensor.unsqueeze(0).to(torch.device(device_str))
 
 
 def calibrate_probs(
@@ -575,101 +570,285 @@ def calibrate_probs(
     return raw_probs.astype(np.float32), cal.astype(np.float32)
 
 
-def main():
-    st.set_page_config(page_title="IDDM 血糖値3クラス分類", layout="wide")
-    st.title("IDDM 血糖値3クラス分類（FaceLandmarker 輪郭ポリゴン版）")
-
-    extractor = get_extractor()
-    model, device_str, err_msg = load_trained_model(str(MODEL_PATH))
-
-    with st.sidebar:
-        st.header("推論・前処理設定")
-        status_text = "ポリゴン有効" if extractor.is_polygon_active else "検出器未初期化"
-        st.caption(f"輪郭抽出: `{extractor.mode_label}` ({status_text}) / Device: `{device_str}`")
-        st.caption(f"切り抜き設定: `scale={POLYGON_SCALE:.2f}, pad={CROP_PAD_RATIO:.2f}`")
-        if extractor.landmarker is None and extractor.init_error:
-            st.caption(f"FaceLandmarker詳細: `{extractor.init_error}`")
-
-        enable_mask = st.checkbox("顔輪郭ポリゴンで背景を除去（色味保持）", value=True)
-        allow_fallback = st.checkbox("顔未検出時も中央枠で判定する（Fallback）", value=False)
-        show_roi_preview = st.checkbox("前処理後の切り出し画像を表示", value=True)
-
-        st.divider()
-        st.subheader("確率補正（Boost）")
-        temp = st.slider("Temperature", min_value=0.5, max_value=3.0, value=DEFAULT_TEMPERATURE, step=0.05)
-        boost_norm = st.slider("正常 (0) Boost", min_value=0.1, max_value=3.0, value=DEFAULT_BOOSTS[0], step=0.05)
-        boost_hyper = st.slider("高血糖 (1) Boost", min_value=0.1, max_value=3.0, value=DEFAULT_BOOSTS[1], step=0.05)
-        boost_hypo = st.slider("低血糖 (2) Boost", min_value=0.1, max_value=3.0, value=DEFAULT_BOOSTS[2], step=0.05)
-
-    if err_msg or model is None:
-        st.error(err_msg or "モデルの読み込みに失敗しました。")
-        return
-
-    uploaded_files = st.file_uploader(
-        "顔画像をアップロード（複数枚対応・各画像独立判定）",
-        type=["jpg", "jpeg", "png", "bmp", "webp"],
-        accept_multiple_files=True,
+def predict_single_bgr(
+    img_bgr: np.ndarray,
+    model: Unified3ClassModel,
+    device_str: str,
+    img_size: int,
+    extractor: FaceContourPolygonExtractor,
+    temperature: float,
+    class_boosts: tuple[float, float, float],
+    enable_mask: bool,
+) -> dict:
+    face_ok, processed_bgr, mode_str = preprocess_face_only_keep_color(
+        img_bgr, extractor=extractor, enable_mask=enable_mask
     )
-
-    if not uploaded_files:
-        st.info("画像を1枚以上アップロードすると判定を実行します。")
-        return
-
-    class_boosts = (boost_norm, boost_hyper, boost_hypo)
-    device = torch.device(device_str)
-    valid_cnt = 0
-    skip_cnt = 0
+    if not face_ok:
+        return {
+            "face_ok": False,
+            "mode_str": mode_str,
+            "pred_id": None,
+            "pred_conf": 0.0,
+            "raw_probs": None,
+            "cal_probs": None,
+            "cropped_rgb": None,
+        }
 
     with torch.inference_mode():
-        for up in uploaded_files:
-            img_bgr = decode_uploaded_image_bgr(up.getvalue())
+        tensor = to_tensor(processed_bgr, device_str=device_str, img_size=img_size)
+        logits = model(tensor)
+        raw_p, cal_p = calibrate_probs(logits, temperature=temperature, class_boosts=class_boosts)
+
+    pred_id = int(np.argmax(cal_p))
+    pred_conf = float(cal_p[pred_id])
+    cropped_rgb = cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB)
+    return {
+        "face_ok": True,
+        "mode_str": mode_str,
+        "pred_id": pred_id,
+        "pred_conf": pred_conf,
+        "raw_probs": raw_p,
+        "cal_probs": cal_p,
+        "cropped_rgb": cropped_rgb,
+    }
+
+
+def render_prediction_card(title: str, res: dict):
+    st.markdown(f"#### {title}")
+    if not res["face_ok"]:
+        st.warning(f"顔が検出できなかったため判定をスキップしました（検出モード: {res['mode_str']}）")
+        return
+
+    pred_id = res["pred_id"]
+    pred_conf = res["pred_conf"]
+    raw_p = res["raw_probs"]
+    cal_p = res["cal_probs"]
+
+    col_img, col_info = st.columns([1, 2])
+    with col_img:
+        st.image(res["cropped_rgb"], caption=f"切り抜き入力 ({res['mode_str']})", use_container_width=True)
+    with col_info:
+        st.markdown(f"**単発判定**: `ID {pred_id}` — **{CLASS_NAMES[pred_id]}** (Conf: `{pred_conf:.2f}`)")
+        st.caption(
+            f"補正前確率: [正常: {raw_p[0]:.2f}, 高血糖: {raw_p[1]:.2f}, 低血糖: {raw_p[2]:.2f}]"
+        )
+        st.caption(
+            f"補正後確率: [正常: {cal_p[0]:.2f}, 高血糖: {cal_p[1]:.2f}, 低血糖: {cal_p[2]:.2f}]"
+        )
+        c0, c1, c2 = st.columns(3)
+        c0.metric("正常 (0)", f"{cal_p[0]:.2f}")
+        c1.metric("高血糖 (1)", f"{cal_p[1]:.2f}")
+        c2.metric("低血糖 (2)", f"{cal_p[2]:.2f}")
+
+
+def main():
+    st.set_page_config(page_title="IDDM V93 血糖状態推定", layout="wide")
+    st.title("IDDM V93 血糖状態推定システム（独立判定版）")
+    st.caption("閾値基準: 低血糖 `<70 mg/dL` (ID 2) / 正常 `70-299 mg/dL` (ID 0) / 高血糖 `>=300 mg/dL` (ID 1)")
+
+    with st.sidebar:
+        st.header("モデル・推論設定")
+        model_path_str = st.text_input("モデル重みパス", value=str(DEFAULT_MODEL_PATH))
+        temp = st.slider("Temperature", min_value=0.50, max_value=3.00, value=1.20, step=0.05)
+        st.markdown("**クラス補正倍率 (Boosts)**")
+        b_norm = st.number_input("正常 (ID 0)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
+        b_hyper = st.number_input("高血糖 (ID 1)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
+        b_hypo = st.number_input("低血糖 (ID 2)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
+        enable_mask = st.checkbox("顔輪郭ポリゴンマスクを有効化", value=True)
+        show_each_card = st.checkbox("一括判定でも各画像のカードを表示", value=True)
+
+    class_boosts = (float(b_norm), float(b_hyper), float(b_hypo))
+    model, device_str, err_msg, model_name, img_size = load_trained_model(model_path_str)
+    extractor = get_face_extractor()
+
+    if err_msg or model is None:
+        st.error(err_msg or "モデルの初期化に失敗しました。")
+        return
+
+    st.info(
+        f"モデル: `{model_name}` (size=`{img_size}`, device=`{device_str}`) | "
+        f"輪郭抽出器: `{extractor.mode_label}` (scale=`{POLYGON_SCALE}`, pad=`{CROP_PAD_RATIO}`) | "
+        f"Boosts=[正常:{class_boosts[0]:.2f}, 高血糖:{class_boosts[1]:.2f}, 低血糖:{class_boosts[2]:.2f}]"
+    )
+
+    tab_single, tab_batch, tab_camera = st.tabs(["静止画（1枚〜複数枚）", "フォルダ一括判定", "カメラ撮影"])
+
+    with tab_single:
+        uploaded_files = st.file_uploader(
+            "静止画を選択してください（複数選択可・各画像ごとに独立判定）",
+            type=["jpg", "jpeg", "png", "bmp", "webp"],
+            accept_multiple_files=True,
+            key="single_uploader",
+        )
+        if uploaded_files:
+            t0 = time.time()
+            valid_count = 0
+            skipped_count = 0
+            class_counts = {0: 0, 1: 0, 2: 0}
+            summary_rows = []
+
+            for idx, up in enumerate(uploaded_files, 1):
+                raw_bytes = up.getvalue()
+                img_bgr = decode_bytes_to_bgr_exif(raw_bytes)
+                if img_bgr is None:
+                    skipped_count += 1
+                    summary_rows.append({"No": idx, "ファイル名": up.name, "判定": "読込失敗"})
+                    continue
+
+                res = predict_single_bgr(
+                    img_bgr=img_bgr,
+                    model=model,
+                    device_str=device_str,
+                    img_size=img_size,
+                    extractor=extractor,
+                    temperature=temp,
+                    class_boosts=class_boosts,
+                    enable_mask=enable_mask,
+                )
+                if not res["face_ok"]:
+                    skipped_count += 1
+                    summary_rows.append({"No": idx, "ファイル名": up.name, "判定": "顔未検出スキップ"})
+                    if show_each_card:
+                        render_prediction_card(f"[{idx}/{len(uploaded_files)}] {up.name}", res)
+                    continue
+
+                valid_count += 1
+                pid = res["pred_id"]
+                class_counts[pid] = class_counts.get(pid, 0) + 1
+                cal_p = res["cal_probs"]
+                summary_rows.append(
+                    {
+                        "No": idx,
+                        "ファイル名": up.name,
+                        "判定": CLASS_SHORT_LABELS[pid],
+                        "Conf": round(res["pred_conf"], 2),
+                        "正常": round(float(cal_p[0]), 2),
+                        "高血糖": round(float(cal_p[1]), 2),
+                        "低血糖": round(float(cal_p[2]), 2),
+                    }
+                )
+                if show_each_card:
+                    render_prediction_card(f"[{idx}/{len(uploaded_files)}] {up.name}", res)
+
+            elapsed = time.time() - t0
             st.markdown("---")
-            st.subheader(f"ファイル: {up.name}")
-
-            if img_bgr is None:
-                st.warning("画像を読み込めなかったためスキップしました。")
-                skip_cnt += 1
-                continue
-
-            face_ok, processed_bgr, mode_str = preprocess_face_only_keep_color(
-                img_bgr,
-                extractor=extractor,
-                enable_mask=enable_mask,
-                allow_fallback=allow_fallback,
+            st.markdown("### 集計結果")
+            st.text(
+                f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 "
+                f"| 正常: {class_counts[0]} 枚 / 高血糖: {class_counts[1]} 枚 / 低血糖: {class_counts[2]} 枚 "
+                f"({elapsed:.1f}s)"
             )
-            if not face_ok:
-                st.warning(f"検出モード: `{mode_str}` — 顔が検出できなかったため判定をスキップしました。")
-                skip_cnt += 1
-                continue
+            m0, m1, m2, m3 = st.columns(4)
+            m0.metric("正常", f"{class_counts[0]} 枚")
+            m1.metric("高血糖", f"{class_counts[1]} 枚")
+            m2.metric("低血糖", f"{class_counts[2]} 枚")
+            m3.metric("未検出スキップ", f"{skipped_count} 枚")
+            if summary_rows:
+                st.dataframe(summary_rows, use_container_width=True)
 
-            valid_cnt += 1
-            tensor = to_tensor(processed_bgr, device)
-            logits = model(tensor)
-            raw_p, cal_p = calibrate_probs(logits, temp, class_boosts)
-            pred_id = int(np.argmax(cal_p))
-            pred_conf = float(cal_p[pred_id])
+    with tab_batch:
+        folder_path_str = st.text_input("評価対象フォルダパス", value=str(BASE_DIR / "images"))
+        recursive = st.checkbox("サブフォルダも含める", value=True)
+        run_batch = st.button("フォルダ一括推論を実行", type="primary")
 
-            col1, col2 = st.columns([1, 2])
-            with col1:
-                if show_roi_preview:
-                    roi_rgb = cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB)
-                    st.image(roi_rgb, caption=f"前処理ROI ({mode_str})", width="stretch")
-                else:
-                    orig_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-                    st.image(orig_rgb, caption="元画像", width="stretch")
-
-            with col2:
-                st.markdown(f"**判定結果**: `{CLASS_NAMES[pred_id]}`（確度: `{pred_conf:.2f}`）")
-                st.caption(f"検出モード: `{mode_str}`")
-                st.write(
-                    f"補正前確率 — 正常: `{raw_p[0]:.2f}` / 高血糖: `{raw_p[1]:.2f}` / 低血糖: `{raw_p[2]:.2f}`"
+        if run_batch:
+            folder_path = Path(folder_path_str)
+            exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+            if not folder_path.exists() or not folder_path.is_dir():
+                st.error(f"フォルダが見つかりません: {folder_path}")
+            else:
+                iterator = folder_path.rglob("*") if recursive else folder_path.iterdir()
+                img_files = sorted(
+                    [p for p in iterator if p.is_file() and p.suffix.lower() in exts],
+                    key=lambda p: str(p).lower(),
                 )
-                st.write(
-                    f"補正後確率 — 正常: `{cal_p[0]:.2f}` / 高血糖: `{cal_p[1]:.2f}` / 低血糖: `{cal_p[2]:.2f}`"
-                )
+                st.write(f"評価対象静止画数: **{len(img_files)}** 枚")
+                if img_files:
+                    t0 = time.time()
+                    prog = st.progress(0)
+                    valid_count = 0
+                    skipped_count = 0
+                    class_counts = {0: 0, 1: 0, 2: 0}
+                    rows = []
 
-    st.markdown("---")
-    st.caption(f"集計: 有効判定 {valid_cnt} 枚 / 顔未検出スキップ {skip_cnt} 枚")
+                    for i, img_path in enumerate(img_files, 1):
+                        disp_name = (
+                            str(img_path.relative_to(folder_path))
+                            if img_path.is_relative_to(folder_path)
+                            else img_path.name
+                        )
+                        try:
+                            img_bgr = decode_bytes_to_bgr_exif(img_path.read_bytes())
+                        except Exception:
+                            img_bgr = None
+
+                        if img_bgr is None:
+                            skipped_count += 1
+                            rows.append({"No": i, "ファイル": disp_name, "判定": "読込失敗"})
+                        else:
+                            res = predict_single_bgr(
+                                img_bgr=img_bgr,
+                                model=model,
+                                device_str=device_str,
+                                img_size=img_size,
+                                extractor=extractor,
+                                temperature=temp,
+                                class_boosts=class_boosts,
+                                enable_mask=enable_mask,
+                            )
+                            if not res["face_ok"]:
+                                skipped_count += 1
+                                rows.append({"No": i, "ファイル": disp_name, "判定": "顔未検出スキップ"})
+                            else:
+                                valid_count += 1
+                                pid = res["pred_id"]
+                                class_counts[pid] = class_counts.get(pid, 0) + 1
+                                cal_p = res["cal_probs"]
+                                rows.append(
+                                    {
+                                        "No": i,
+                                        "ファイル": disp_name,
+                                        "判定": CLASS_SHORT_LABELS[pid],
+                                        "Conf": round(res["pred_conf"], 2),
+                                        "正常": round(float(cal_p[0]), 2),
+                                        "高血糖": round(float(cal_p[1]), 2),
+                                        "低血糖": round(float(cal_p[2]), 2),
+                                    }
+                                )
+                        prog.progress(i / len(img_files))
+
+                    elapsed = time.time() - t0
+                    st.markdown("### 一括集計結果")
+                    st.text(
+                        f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 "
+                        f"| 正常: {class_counts[0]} 枚 / 高血糖: {class_counts[1]} 枚 / 低血糖: {class_counts[2]} 枚 "
+                        f"({elapsed:.1f}s)"
+                    )
+                    c0, c1, c2, c3 = st.columns(4)
+                    c0.metric("正常", f"{class_counts[0]} 枚")
+                    c1.metric("高血糖", f"{class_counts[1]} 枚")
+                    c2.metric("低血糖", f"{class_counts[2]} 枚")
+                    c3.metric("未検出スキップ", f"{skipped_count} 枚")
+                    st.dataframe(rows, use_container_width=True)
+
+    with tab_camera:
+        cam_photo = st.camera_input("カメラで撮影（独立単発判定）")
+        if cam_photo is not None:
+            img_bgr = decode_bytes_to_bgr_exif(cam_photo.getvalue())
+            if img_bgr is None:
+                st.error("カメラ画像の読み込みに失敗しました。")
+            else:
+                res = predict_single_bgr(
+                    img_bgr=img_bgr,
+                    model=model,
+                    device_str=device_str,
+                    img_size=img_size,
+                    extractor=extractor,
+                    temperature=temp,
+                    class_boosts=class_boosts,
+                    enable_mask=enable_mask,
+                )
+                render_prediction_card("カメラ単発判定結果", res)
 
 
 if __name__ == "__main__":
