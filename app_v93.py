@@ -1,10 +1,10 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM V93 血糖状態推定アプリ（Streamlit / 輪郭縮小・独立判定・モデル自動判別・診断強化版）
+IDDM V93 血糖状態推定アプリ（Streamlit / 低血糖見逃し抑制・輪郭縮小・独立判定・診断強化版）
 - MediaPipe FaceLandmarker (Tasks API) による顔輪郭ポリゴン切り抜き優先
 - YuNet / Haar 輪郭ポリゴンへの自動フォールバック + 暗所向けCLAHE検出補助対応
 - グレーワールドWB・ポリゴンマスク＆パディング仕様を train_fast_v86.py / predict_images_v93.py と完全統一
-- 検出モード・平均輝度・低確度アラート表示と温度スケーリング／ブーストの整合維持
+- 低血糖クラス補正倍率（デフォルト 1.25）＋ 低血糖要注意アラート（P_hypo >= 閾値）で見逃しを抑制
 - 静止画・フォルダ一括・カメラ入力すべてで独立判定（履歴引きずりなし）
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 """
@@ -53,10 +53,12 @@ CLAHE_CLIP_LIMIT = 2.5
 CLAHE_TILE_GRID = (8, 8)
 LOW_CONF_THRESHOLD = 0.50
 LOW_LUMA_THRESHOLD = 65.0
+HYPO_WATCH_THRESHOLD = 0.22
 
 DEFAULT_IMAGE_SIZE = 224
 DEFAULT_MODEL_NAME = "mobilenetv3_large_100"
 NUM_CLASSES = 3
+HYPO_CLASS_ID = 2
 
 CLASS_NAMES = {
     0: "正常範囲 (Normal: 70-299 mg/dL)",
@@ -528,11 +530,11 @@ class Unified3ClassModel(nn.Module):
 @st.cache_resource
 def load_trained_model(
     model_path_str: str,
-) -> tuple[Unified3ClassModel | None, str, str, str, int]:
+) -> tuple[Unified3ClassModel | None, str, str, str, int, float | None]:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     p = Path(model_path_str)
     if not p.exists():
-        return None, str(device), f"モデル重みが見つかりません: {p}", "", DEFAULT_IMAGE_SIZE
+        return None, str(device), f"モデル重みが見つかりません: {p}", "", DEFAULT_IMAGE_SIZE, None
 
     try:
         checkpoint = torch.load(p, map_location=device)
@@ -540,10 +542,12 @@ def load_trained_model(
             state_dict = checkpoint["state_dict"]
             model_name = checkpoint.get("model_name", DEFAULT_MODEL_NAME)
             img_size = int(checkpoint.get("img_size", DEFAULT_IMAGE_SIZE))
+            ckpt_hypo_weight = checkpoint.get("hypo_weight", None)
         else:
             state_dict = checkpoint
             model_name = "mobilenetv3_small_100"
             img_size = DEFAULT_IMAGE_SIZE
+            ckpt_hypo_weight = None
 
         hidden_dim = 128
         if "classifier.1.weight" in state_dict:
@@ -557,9 +561,9 @@ def load_trained_model(
         ).to(device)
         model.load_state_dict(state_dict, strict=False)
         model.eval()
-        return model, str(device), "", model_name, img_size
+        return model, str(device), "", model_name, img_size, ckpt_hypo_weight
     except Exception as e:
-        return None, str(device), f"モデル読み込みエラー: {e}", "", DEFAULT_IMAGE_SIZE
+        return None, str(device), f"モデル読み込みエラー: {e}", "", DEFAULT_IMAGE_SIZE, None
 
 
 def decode_bytes_to_bgr_exif(raw_bytes: bytes) -> np.ndarray | None:
@@ -676,11 +680,8 @@ def calibrate_probs(
     temperature: float,
     class_boosts: tuple[float, float, float],
 ) -> tuple[np.ndarray, np.ndarray]:
-    # 1. 元ロジットの確率
     raw_probs = F.softmax(logits, dim=1)[0].detach().cpu().numpy().astype(np.float64)
-    # 2. 温度スケーリング適用後に softmax
     scaled_probs = F.softmax(logits / max(temperature, 1e-6), dim=1)[0].detach().cpu().numpy().astype(np.float64)
-    # 3. クラス補正倍率（Boosts）を乗算して再正規化
     cal = scaled_probs * np.asarray(class_boosts, dtype=np.float64)
     total = float(cal.sum())
     if total > 1e-8:
@@ -688,14 +689,21 @@ def calibrate_probs(
     return raw_probs.astype(np.float32), cal.astype(np.float32)
 
 
-def build_low_conf_alert(
+def build_diagnostic_alert(
+    pred_id: int,
     pred_conf: float,
+    cal_probs: np.ndarray,
     mean_luma: float,
     mode_str: str,
     low_conf_thresh: float = LOW_CONF_THRESHOLD,
     low_luma_thresh: float = LOW_LUMA_THRESHOLD,
-) -> str | None:
+    hypo_watch_thresh: float = HYPO_WATCH_THRESHOLD,
+) -> tuple[str | None, bool]:
     reasons: list[str] = []
+    hypo_prob = float(cal_probs[HYPO_CLASS_ID])
+    is_hypo_watch = (pred_id != HYPO_CLASS_ID) and (hypo_prob >= hypo_watch_thresh)
+    if is_hypo_watch:
+        reasons.append(f"低血糖要注意(P_hypo={hypo_prob:.2f} >= {hypo_watch_thresh:.2f})")
     if pred_conf < low_conf_thresh:
         reasons.append(f"低確度({pred_conf:.2f} < {low_conf_thresh:.2f})")
     if "clahe_fallback" in mode_str:
@@ -703,8 +711,8 @@ def build_low_conf_alert(
     if mean_luma < low_luma_thresh:
         reasons.append(f"低輝度({mean_luma:.1f} < {low_luma_thresh:.1f})")
     if not reasons:
-        return None
-    return " / ".join(reasons)
+        return None, False
+    return " / ".join(reasons), is_hypo_watch
 
 
 def predict_single_bgr(
@@ -719,16 +727,28 @@ def predict_single_bgr(
     apply_wb: bool = ENABLE_GRAY_WORLD_WB,
     low_conf_thresh: float = LOW_CONF_THRESHOLD,
     low_luma_thresh: float = LOW_LUMA_THRESHOLD,
+    hypo_watch_thresh: float = HYPO_WATCH_THRESHOLD,
 ) -> dict:
     face_ok, processed_bgr, mode_str, mean_luma = preprocess_face_only_keep_color_with_meta(
         img_bgr, extractor=extractor, enable_mask=enable_mask, apply_wb=apply_wb
     )
     if not face_ok:
+        alert_msg, is_hypo_watch = build_diagnostic_alert(
+            pred_id=-1,
+            pred_conf=0.0,
+            cal_probs=np.zeros(NUM_CLASSES, dtype=np.float32),
+            mean_luma=mean_luma,
+            mode_str=mode_str,
+            low_conf_thresh=low_conf_thresh,
+            low_luma_thresh=low_luma_thresh,
+            hypo_watch_thresh=hypo_watch_thresh,
+        )
         return {
             "face_ok": False,
             "mode_str": mode_str,
             "mean_luma": mean_luma,
-            "alert_msg": build_low_conf_alert(0.0, mean_luma, mode_str, low_conf_thresh, low_luma_thresh),
+            "alert_msg": alert_msg,
+            "is_hypo_watch": is_hypo_watch,
             "pred_id": None,
             "pred_conf": 0.0,
             "raw_probs": None,
@@ -744,18 +764,22 @@ def predict_single_bgr(
     pred_id = int(np.argmax(cal_p))
     pred_conf = float(cal_p[pred_id])
     cropped_rgb = cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB)
-    alert_msg = build_low_conf_alert(
+    alert_msg, is_hypo_watch = build_diagnostic_alert(
+        pred_id=pred_id,
         pred_conf=pred_conf,
+        cal_probs=cal_p,
         mean_luma=mean_luma,
         mode_str=mode_str,
         low_conf_thresh=low_conf_thresh,
         low_luma_thresh=low_luma_thresh,
+        hypo_watch_thresh=hypo_watch_thresh,
     )
     return {
         "face_ok": True,
         "mode_str": mode_str,
         "mean_luma": mean_luma,
         "alert_msg": alert_msg,
+        "is_hypo_watch": is_hypo_watch,
         "pred_id": pred_id,
         "pred_conf": pred_conf,
         "raw_probs": raw_p,
@@ -793,7 +817,7 @@ def render_prediction_card(title: str, res: dict):
             f"補正後確率: [正常: {cal_p[0]:.2f}, 高血糖: {cal_p[1]:.2f}, 低血糖: {cal_p[2]:.2f}]"
         )
         if alert_msg:
-            st.warning(f"低確度/環境アラート: {alert_msg}")
+            st.warning(f"低血糖要注意/環境アラート: {alert_msg}")
         c0, c1, c2 = st.columns(3)
         c0.metric("正常 (0)", f"{cal_p[0]:.2f}")
         c1.metric("高血糖 (1)", f"{cal_p[1]:.2f}")
@@ -802,17 +826,24 @@ def render_prediction_card(title: str, res: dict):
 
 def main():
     st.set_page_config(page_title="IDDM V93 血糖状態推定", layout="wide")
-    st.title("IDDM V93 血糖状態推定システム（独立判定版）")
+    st.title("IDDM V93 血糖状態推定システム（低血糖見逃し抑制・独立判定版）")
     st.caption("閾値基準: 低血糖 `<70 mg/dL` (ID 2) / 正常 `70-299 mg/dL` (ID 0) / 高血糖 `>=300 mg/dL` (ID 1)")
 
     with st.sidebar:
         st.header("モデル・推論設定")
         model_path_str = st.text_input("モデル重みパス", value=str(DEFAULT_MODEL_PATH))
-        temp = st.slider("Temperature", min_value=0.50, max_value=3.00, value=1.20, step=0.05)
+        temp = st.slider("Temperature", min_value=0.50, max_value=3.00, value=1.15, step=0.05)
         st.markdown("**クラス補正倍率 (Boosts)**")
         b_norm = st.number_input("正常 (ID 0)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
         b_hyper = st.number_input("高血糖 (ID 1)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
-        b_hypo = st.number_input("低血糖 (ID 2)", min_value=0.10, max_value=5.00, value=1.00, step=0.05)
+        b_hypo = st.number_input("低血糖 (ID 2)", min_value=0.10, max_value=5.00, value=1.25, step=0.05)
+        hypo_watch_thresh = st.slider(
+            "低血糖要注意アラート閾値 (P_hypo)",
+            min_value=0.05,
+            max_value=0.60,
+            value=HYPO_WATCH_THRESHOLD,
+            step=0.01,
+        )
         enable_mask = st.checkbox("顔輪郭ポリゴンマスクを有効化", value=True)
         apply_wb = st.checkbox("グレーワールドWBを有効化", value=ENABLE_GRAY_WORLD_WB)
         enable_clahe = st.checkbox("暗所向けCLAHE検出補助を有効化", value=True)
@@ -825,7 +856,7 @@ def main():
         show_each_card = st.checkbox("一括判定でも各画像のカードを表示", value=True)
 
     class_boosts = (float(b_norm), float(b_hyper), float(b_hypo))
-    model, device_str, err_msg, model_name, img_size = load_trained_model(model_path_str)
+    model, device_str, err_msg, model_name, img_size, ckpt_hypo_weight = load_trained_model(model_path_str)
     extractor = get_face_extractor()
     extractor.enable_clahe_fallback = bool(enable_clahe)
 
@@ -833,10 +864,12 @@ def main():
         st.error(err_msg or "モデルの初期化に失敗しました。")
         return
 
+    hw_label = f"{ckpt_hypo_weight:.2f}" if ckpt_hypo_weight is not None else "N/A"
     st.info(
-        f"モデル: `{model_name}` (size=`{img_size}`, device=`{device_str}`) | "
+        f"モデル: `{model_name}` (size=`{img_size}`, 学習時HypoWeight=`{hw_label}`, device=`{device_str}`) | "
         f"輪郭抽出器: `{extractor.mode_label}` (scale=`{POLYGON_SCALE}`, pad=`{CROP_PAD_RATIO}`, WB=`{apply_wb}`) | "
-        f"Boosts=[正常:{class_boosts[0]:.2f}, 高血糖:{class_boosts[1]:.2f}, 低血糖:{class_boosts[2]:.2f}]"
+        f"Boosts=[正常:{class_boosts[0]:.2f}, 高血糖:{class_boosts[1]:.2f}, 低血糖:{class_boosts[2]:.2f}], "
+        f"HypoWatch>=`{hypo_watch_thresh:.2f}`"
     )
 
     tab_single, tab_batch, tab_camera = st.tabs(["静止画（1枚〜複数枚）", "フォルダ一括判定", "カメラ撮影"])
@@ -853,6 +886,7 @@ def main():
             valid_count = 0
             skipped_count = 0
             alert_count = 0
+            hypo_watch_count = 0
             class_counts = {0: 0, 1: 0, 2: 0}
             summary_rows = []
 
@@ -885,6 +919,7 @@ def main():
                     apply_wb=apply_wb,
                     low_conf_thresh=low_conf_thresh,
                     low_luma_thresh=low_luma_thresh,
+                    hypo_watch_thresh=hypo_watch_thresh,
                 )
                 if not res["face_ok"]:
                     skipped_count += 1
@@ -908,6 +943,8 @@ def main():
                 cal_p = res["cal_probs"]
                 if res.get("alert_msg"):
                     alert_count += 1
+                if res.get("is_hypo_watch"):
+                    hypo_watch_count += 1
                 summary_rows.append(
                     {
                         "No": idx,
@@ -929,7 +966,8 @@ def main():
             st.markdown("---")
             st.markdown("### 集計結果")
             st.text(
-                f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 / アラート: {alert_count} 枚 "
+                f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 / "
+                f"アラート: {alert_count} 枚 (うち低血糖要注意: {hypo_watch_count} 枚) "
                 f"| 正常: {class_counts[0]} 枚 / 高血糖: {class_counts[1]} 枚 / 低血糖: {class_counts[2]} 枚 "
                 f"({elapsed:.1f}s)"
             )
@@ -937,7 +975,7 @@ def main():
             m0.metric("正常", f"{class_counts[0]} 枚")
             m1.metric("高血糖", f"{class_counts[1]} 枚")
             m2.metric("低血糖", f"{class_counts[2]} 枚")
-            m3.metric("未検出スキップ", f"{skipped_count} 枚")
+            m3.metric("低血糖要注意", f"{hypo_watch_count} 枚")
             if summary_rows:
                 st.dataframe(summary_rows, use_container_width=True)
 
@@ -964,6 +1002,7 @@ def main():
                     valid_count = 0
                     skipped_count = 0
                     alert_count = 0
+                    hypo_watch_count = 0
                     class_counts = {0: 0, 1: 0, 2: 0}
                     rows = []
 
@@ -1003,6 +1042,7 @@ def main():
                                 apply_wb=apply_wb,
                                 low_conf_thresh=low_conf_thresh,
                                 low_luma_thresh=low_luma_thresh,
+                                hypo_watch_thresh=hypo_watch_thresh,
                             )
                             if not res["face_ok"]:
                                 skipped_count += 1
@@ -1023,6 +1063,8 @@ def main():
                                 cal_p = res["cal_probs"]
                                 if res.get("alert_msg"):
                                     alert_count += 1
+                                if res.get("is_hypo_watch"):
+                                    hypo_watch_count += 1
                                 rows.append(
                                     {
                                         "No": i,
@@ -1042,7 +1084,8 @@ def main():
                     elapsed = time.time() - t0
                     st.markdown("### 一括集計結果")
                     st.text(
-                        f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 / アラート: {alert_count} 枚 "
+                        f"[集計] 有効判定: {valid_count} 枚 / 顔未検出スキップ: {skipped_count} 枚 / "
+                        f"アラート: {alert_count} 枚 (うち低血糖要注意: {hypo_watch_count} 枚) "
                         f"| 正常: {class_counts[0]} 枚 / 高血糖: {class_counts[1]} 枚 / 低血糖: {class_counts[2]} 枚 "
                         f"({elapsed:.1f}s)"
                     )
@@ -1050,7 +1093,7 @@ def main():
                     c0.metric("正常", f"{class_counts[0]} 枚")
                     c1.metric("高血糖", f"{class_counts[1]} 枚")
                     c2.metric("低血糖", f"{class_counts[2]} 枚")
-                    c3.metric("未検出スキップ", f"{skipped_count} 枚")
+                    c3.metric("低血糖要注意", f"{hypo_watch_count} 枚")
                     st.dataframe(rows, use_container_width=True)
 
     with tab_camera:
@@ -1072,6 +1115,7 @@ def main():
                     apply_wb=apply_wb,
                     low_conf_thresh=low_conf_thresh,
                     low_luma_thresh=low_luma_thresh,
+                    hypo_watch_thresh=hypo_watch_thresh,
                 )
                 render_prediction_card("カメラ単発判定結果", res)
 
