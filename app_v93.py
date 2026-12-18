@@ -1,13 +1,12 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM V93 血糖状態推定 Streamlit アプリ（低血糖見逃し抑制・互換性改良版）
+IDDM V93 血糖状態推定 Streamlit アプリ（低血糖見逃し抑制・カメラ撮影・一括リセット対応）
 - 閾値: <70 低血糖(2), 70-299 正常(0), >=300 高血糖(1)
 - train_fast_v86.py (backbone.* / classifier.*) および expr_imgonly 系チェックポイント対応
-- サイドバーから低血糖ブースト・低血糖要注意しきい値・低血糖救済を調整可能
+- 「ファイルから読み込み」「写真撮影（カメラ）」切替＆ワンクリック一括リセット対応
 """
 
 import io
-import os
 import urllib.request
 from pathlib import Path
 
@@ -835,6 +834,7 @@ def discover_checkpoints() -> list[str]:
 
 
 def predict_single_image_bytes(
+    file_name: str,
     raw_bytes: bytes,
     model: AppV93Classifier,
     device: torch.device,
@@ -851,7 +851,7 @@ def predict_single_image_bytes(
 ) -> dict | None:
     img_bgr = read_image_bytes_exif(raw_bytes)
     if img_bgr is None:
-        return None
+        return {"file_name": file_name, "error": "画像を読み込めませんでした。"}
 
     mean_luma = float(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).mean())
     found, rgb_arr, cut_rgb, det_mode, expr_vec, expr_info = preprocess_for_app(
@@ -862,6 +862,7 @@ def predict_single_image_bytes(
     )
     if not found:
         return {
+            "file_name": file_name,
             "found": False,
             "det_mode": det_mode,
             "mean_luma": mean_luma,
@@ -907,6 +908,7 @@ def predict_single_image_bytes(
     p_hypo = float(adj_probs[HYPO_CLASS_ID])
 
     return {
+        "file_name": file_name,
         "found": True,
         "det_mode": det_mode,
         "mean_luma": mean_luma,
@@ -926,13 +928,87 @@ def predict_single_image_bytes(
     }
 
 
+def render_result_card(res: dict, hypo_watch: float, low_conf: float, low_luma: float):
+    fname = res["file_name"]
+    st.markdown("---")
+    if "error" in res:
+        st.warning(f"**{fname}**: {res['error']}")
+        return
+
+    if not res["found"]:
+        st.warning(f"**{fname}**: 顔を検出できませんでした（輝度: {res['mean_luma']:.1f}）。")
+        st.image(res["orig_rgb"], caption=f"{fname} (元画像)", width=260)
+        return
+
+    c1, c2, c3 = st.columns([1.1, 1.1, 1.8])
+    with c1:
+        st.image(res["orig_rgb"], caption=f"元画像: {fname}", use_container_width=True)
+    with c2:
+        st.image(res["cut_rgb"], caption=f"切り抜き [{res['det_mode']}]", use_container_width=True)
+    with c3:
+        st.subheader(res["pred_label"])
+        st.write(
+            f"単発判定: **ID {res['pred_id']}** (確度: **{res['conf']:.2f}** / 低血糖確率: **{res['p_hypo']:.2f}**)"
+        )
+        st.write(
+            f"補正前確率: [正常: {res['raw_probs'][0]:.2f}, 高血糖: {res['raw_probs'][1]:.2f}, 低血糖: {res['raw_probs'][2]:.2f}]"
+        )
+        st.write(
+            f"補正後確率: [正常: {res['adj_probs'][0]:.2f}, 高血糖: {res['adj_probs'][1]:.2f}, 低血糖: {res['adj_probs'][2]:.2f}]"
+        )
+        e_info = res["expr_info"]
+        st.caption(
+            f"平均輝度: {res['mean_luma']:.1f} | EAR: {e_info['ear']:.3f} | MAR: {e_info['mar']:.3f} | 口角比: {e_info['corner_rel']:.3f}"
+        )
+
+        alerts = []
+        if res["rescued"]:
+            alerts.append("低血糖救済適用")
+        if res["hypo_watch"]:
+            alerts.append(f"低血糖要注意 (P_hypo={res['p_hypo']:.2f} >= {hypo_watch:.2f})")
+        if res["low_conf"]:
+            alerts.append(f"低確度 ({res['conf']:.2f} < {low_conf:.2f})")
+        if res["low_luma"]:
+            alerts.append(f"暗所注意 (輝度 {res['mean_luma']:.1f} < {low_luma:.1f})")
+
+        if alerts:
+            st.warning(" / ".join(alerts))
+
+
+def reset_analysis_state():
+    st.session_state["analysis_results"] = []
+    st.session_state["last_batch_sig"] = None
+    st.session_state["input_nonce"] = st.session_state.get("input_nonce", 0) + 1
+
+
 def main():
     st.set_page_config(page_title="IDDM V93 血糖状態推定（低血糖見逃し抑制）", layout="wide")
     st.title("IDDM V93 血糖状態推定アプリ（低血糖見逃し抑制・改良版）")
     st.caption("血糖区分目安: 低血糖 < 70 mg/dL / 正常 70–299 mg/dL / 高血糖 >= 300 mg/dL")
 
+    if "analysis_results" not in st.session_state:
+        st.session_state["analysis_results"] = []
+    if "last_batch_sig" not in st.session_state:
+        st.session_state["last_batch_sig"] = None
+    if "input_nonce" not in st.session_state:
+        st.session_state["input_nonce"] = 0
+
     ckpt_list = discover_checkpoints()
     with st.sidebar:
+        st.header("入力方法・リセット")
+        input_mode = st.radio(
+            "画像データの取得方法",
+            options=["ファイルから読み込み", "写真撮影（カメラ）"],
+            index=0,
+        )
+        st.button(
+            "解析結果をリセット（次の解析へ）",
+            on_click=reset_analysis_state,
+            use_container_width=True,
+            type="primary",
+        )
+
+        st.divider()
         st.header("モデル・低血糖抑制設定")
         if ckpt_list:
             default_idx = 0
@@ -972,75 +1048,81 @@ def main():
         f"抽出器: **{extractor.mode_label}** | キー不一致数: {meta['missing_count'] + meta['unexpected_count']}"
     )
 
-    uploaded_files = st.file_uploader(
-        "顔画像をアップロード（複数選択可）",
-        type=["jpg", "jpeg", "png", "bmp", "webp"],
-        accept_multiple_files=True,
-    )
+    nonce = st.session_state["input_nonce"]
+    items_to_predict: list[tuple[str, bytes]] = []
 
-    if not uploaded_files:
-        st.write("左のサイドバーで低血糖抑制パラメータを調整し、画像をアップロードして推論を実行してください。")
+    if input_mode == "ファイルから読み込み":
+        uploaded_files = st.file_uploader(
+            "顔画像をアップロード（複数選択可）",
+            type=["jpg", "jpeg", "png", "bmp", "webp"],
+            accept_multiple_files=True,
+            key=f"uploader_{nonce}",
+        )
+        if uploaded_files:
+            for uf in uploaded_files:
+                items_to_predict.append((uf.name, uf.getvalue()))
+    else:
+        camera_photo = st.camera_input("カメラで顔を撮影", key=f"camera_{nonce}")
+        if camera_photo is not None:
+            items_to_predict.append((camera_photo.name or "camera_capture.jpg", camera_photo.getvalue()))
+
+    if items_to_predict:
+        boosts = np.array([1.00, 1.00, float(hypo_boost)], dtype=np.float32)
+        batch_sig = (
+            selected_ckpt,
+            input_mode,
+            tuple((name, len(b), hash(b[:2048]) if len(b) > 0 else 0) for name, b in items_to_predict),
+            round(float(temp), 4),
+            round(float(hypo_boost), 4),
+            round(float(hypo_watch), 4),
+            round(float(hypo_rescue), 4),
+            round(float(hypo_margin), 4),
+            round(float(low_conf), 4),
+            round(float(low_luma), 4),
+            bool(strict_face),
+        )
+        if st.session_state["last_batch_sig"] != batch_sig:
+            computed: list[dict] = []
+            for fname, raw_b in items_to_predict:
+                res = predict_single_image_bytes(
+                    file_name=fname,
+                    raw_bytes=raw_b,
+                    model=model,
+                    device=device,
+                    meta=meta,
+                    extractor=extractor,
+                    temp=temp,
+                    boosts=boosts,
+                    hypo_watch=hypo_watch,
+                    hypo_rescue=hypo_rescue,
+                    hypo_margin=hypo_margin,
+                    low_conf=low_conf,
+                    low_luma=low_luma,
+                    strict_face=strict_face,
+                )
+                if res is not None:
+                    computed.append(res)
+            st.session_state["analysis_results"] = computed
+            st.session_state["last_batch_sig"] = batch_sig
+
+    results = st.session_state.get("analysis_results", [])
+    if not results:
+        st.write("「ファイルから読み込み」または「写真撮影（カメラ）」で画像を指定すると解析結果が表示されます。")
         return
 
-    boosts = np.array([1.00, 1.00, float(hypo_boost)], dtype=np.float32)
-
-    for uf in uploaded_files:
-        res = predict_single_image_bytes(
-            raw_bytes=uf.getvalue(),
-            model=model,
-            device=device,
-            meta=meta,
-            extractor=extractor,
-            temp=temp,
-            boosts=boosts,
-            hypo_watch=hypo_watch,
-            hypo_rescue=hypo_rescue,
-            hypo_margin=hypo_margin,
-            low_conf=low_conf,
-            low_luma=low_luma,
-            strict_face=strict_face,
+    top_col1, top_col2 = st.columns([3, 1])
+    with top_col1:
+        st.markdown(f"### 解析結果（{len(results)} 件）")
+    with top_col2:
+        st.button(
+            "結果を消して次へ",
+            on_click=reset_analysis_state,
+            use_container_width=True,
+            key="reset_top_btn",
         )
-        st.markdown("---")
-        if res is None:
-            st.warning(f"**{uf.name}**: 画像を読み込めませんでした。")
-            continue
 
-        if not res["found"]:
-            st.warning(f"**{uf.name}**: 顔を検出できませんでした（輝度: {res['mean_luma']:.1f}）。")
-            st.image(res["orig_rgb"], caption=f"{uf.name} (元画像)", width=260)
-            continue
-
-        c1, c2, c3 = st.columns([1.1, 1.1, 1.8])
-        with c1:
-            st.image(res["orig_rgb"], caption=f"元画像: {uf.name}", use_container_width=True)
-        with c2:
-            st.image(res["cut_rgb"], caption=f"切り抜き [{res['det_mode']}]", use_container_width=True)
-        with c3:
-            st.subheader(res["pred_label"])
-            st.write(f"単発判定: **ID {res['pred_id']}** (確度: **{res['conf']:.2f}** / 低血糖確率: **{res['p_hypo']:.2f}**)")
-            st.write(
-                f"補正前確率: [正常: {res['raw_probs'][0]:.2f}, 高血糖: {res['raw_probs'][1]:.2f}, 低血糖: {res['raw_probs'][2]:.2f}]"
-            )
-            st.write(
-                f"補正後確率: [正常: {res['adj_probs'][0]:.2f}, 高血糖: {res['adj_probs'][1]:.2f}, 低血糖: {res['adj_probs'][2]:.2f}]"
-            )
-            e_info = res["expr_info"]
-            st.caption(
-                f"平均輝度: {res['mean_luma']:.1f} | EAR: {e_info['ear']:.3f} | MAR: {e_info['mar']:.3f} | 口角比: {e_info['corner_rel']:.3f}"
-            )
-
-            alerts = []
-            if res["rescued"]:
-                alerts.append("低血糖救済適用")
-            if res["hypo_watch"]:
-                alerts.append(f"低血糖要注意 (P_hypo={res['p_hypo']:.2f} >= {hypo_watch:.2f})")
-            if res["low_conf"]:
-                alerts.append(f"低確度 ({res['conf']:.2f} < {low_conf:.2f})")
-            if res["low_luma"]:
-                alerts.append(f"暗所注意 (輝度 {res['mean_luma']:.1f} < {low_luma:.1f})")
-
-            if alerts:
-                st.warning(" / ".join(alerts))
+    for res in results:
+        render_result_card(res, hypo_watch=hypo_watch, low_conf=low_conf, low_luma=low_luma)
 
 
 if __name__ == "__main__":
