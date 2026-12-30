@@ -1,11 +1,10 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM V93/V94 2値分類 Streamlit アプリ（非低血糖 >=70 vs 低血糖 <70 / 完全修正版）
+IDDM V93/V94 2値分類 Streamlit アプリ（非低血糖 >=70 vs 低血糖 <70 / 改良版）
 - mobilenetv3_v94_binary_best.pth (num_classes=2, expr_dim=9, backbone.timm_model.*) 対応
-- preprocess_spec 準拠の EyeAlign (align_and_cut_face_by_eyes) + Soft WB 統合
-- サイドバーに EyeAlign 切り替えトグル（切り分け用に PolyCrop へ戻せる）を搭載
+- チェックポイント内の temperature / best_hypo_thresh 読み込み＆反映対応
+- 2段階アラート (ALERT >= 0.80 / WATCH >= 0.50 / NORMAL) と CSV 出力を統一
 - 旧 Streamlit (use_container_width 未対応) 互換 st_image_compat()
-- 設定リセット / 静止画リセット / 一括結果リセット / カメラリセット ボタン搭載
 """
 
 import csv
@@ -62,8 +61,8 @@ CLAHE_CLIP_LIMIT = 2.5
 CLAHE_TILE_GRID = (8, 8)
 LOW_CONF_THRESHOLD = 0.55
 LOW_LUMA_THRESHOLD = 65.0
-HYPO_THRESH_DEFAULT = 0.50
-HYPO_WATCH_THRESHOLD = 0.30
+HYPO_THRESH_DEFAULT = 0.80
+HYPO_WATCH_THRESHOLD = 0.50
 
 DEFAULT_IMAGE_SIZE = 224
 DEFAULT_MODEL_NAME = "mobilenetv3_large_100"
@@ -534,6 +533,8 @@ def load_trained_model(model_path_str: str):
         "eye_dist_ratio": EYE_DIST_RATIO_DEFAULT,
         "eye_y_ratio": EYE_Y_RATIO_DEFAULT,
         "ckpt_hypo_weight": None,
+        "ckpt_temp": None,
+        "ckpt_thresh": None,
         "remap_mode": "none",
     }
     if not p.exists():
@@ -545,6 +546,8 @@ def load_trained_model(model_path_str: str):
             model_name = checkpoint.get("model_name", DEFAULT_MODEL_NAME)
             img_size = int(checkpoint.get("img_size", DEFAULT_IMAGE_SIZE))
             ckpt_hw = checkpoint.get("hypo_weight", None)
+            ckpt_temp = checkpoint.get("temperature", None)
+            ckpt_thresh = checkpoint.get("best_hypo_thresh", None)
             spec = checkpoint.get("preprocess_spec") or {}
             wb_alpha = float(spec.get("soft_wb_alpha", SOFT_WB_ALPHA))
             eye_align = bool(spec.get("eye_align", True))
@@ -560,6 +563,7 @@ def load_trained_model(model_path_str: str):
         else:
             raw_sd = checkpoint
             model_name, img_size, ckpt_hw = DEFAULT_MODEL_NAME, DEFAULT_IMAGE_SIZE, None
+            ckpt_temp = ckpt_thresh = None
             wb_alpha, eye_align = SOFT_WB_ALPHA, True
             eye_dist_ratio, eye_y_ratio = EYE_DIST_RATIO_DEFAULT, EYE_Y_RATIO_DEFAULT
             expr_mean = expr_std = None
@@ -594,6 +598,8 @@ def load_trained_model(model_path_str: str):
                 "eye_dist_ratio": eye_dist_ratio,
                 "eye_y_ratio": eye_y_ratio,
                 "ckpt_hypo_weight": ckpt_hw,
+                "ckpt_temp": float(ckpt_temp) if ckpt_temp is not None else None,
+                "ckpt_thresh": float(ckpt_thresh) if ckpt_thresh is not None else None,
                 "remap_mode": remap_mode,
             }
         )
@@ -682,6 +688,8 @@ def predict_single_bgr(
             "mode_str": mode_str,
             "mean_luma": mean_luma,
             "alert_msg": " / ".join(reasons) or None,
+            "alert_level": "SKIP",
+            "is_hypo_alert": False,
             "is_hypo_watch": False,
             "pred_id": None,
             "pred_conf": 0.0,
@@ -748,11 +756,18 @@ def predict_single_bgr(
         cal_p = (cal_p / max(float(cal_p.sum()), 1e-8)).astype(np.float32)
 
     p_hypo = float(cal_p[HYPO_CLASS_ID])
-    pred_id = HYPO_CLASS_ID if p_hypo >= hypo_thresh else NON_HYPO_CLASS_ID
+    eff_watch = min(float(hypo_watch_thresh), float(hypo_thresh))
+    is_hypo_alert = p_hypo >= float(hypo_thresh)
+    is_hypo_watch = (not is_hypo_alert) and (p_hypo >= eff_watch)
+    alert_level = "ALERT" if is_hypo_alert else ("WATCH" if is_hypo_watch else "NORMAL")
+
+    pred_id = HYPO_CLASS_ID if is_hypo_alert else NON_HYPO_CLASS_ID
     pred_conf = float(cal_p[pred_id])
-    is_hypo_watch = (pred_id != HYPO_CLASS_ID) and (p_hypo >= hypo_watch_thresh)
-    if is_hypo_watch:
-        reasons.append(f"低血糖要注意(P_hypo={p_hypo:.2f} >= {hypo_watch_thresh:.2f})")
+
+    if is_hypo_alert:
+        reasons.append(f"低血糖判定(P_hypo={p_hypo:.2f} >= {hypo_thresh:.2f})")
+    elif is_hypo_watch:
+        reasons.append(f"低血糖要注意(P_hypo={p_hypo:.2f} >= {eff_watch:.2f})")
     if pred_conf < low_conf_thresh:
         reasons.append(f"低確度({pred_conf:.2f} < {low_conf_thresh:.2f})")
     if "clahe_fallback" in mode_str:
@@ -765,6 +780,8 @@ def predict_single_bgr(
         "mode_str": f"{mode_str} [{used_align_tag}]",
         "mean_luma": mean_luma,
         "alert_msg": " / ".join(reasons) or None,
+        "alert_level": alert_level,
+        "is_hypo_alert": is_hypo_alert,
         "is_hypo_watch": is_hypo_watch,
         "pred_id": pred_id,
         "pred_conf": pred_conf,
@@ -785,11 +802,14 @@ def render_prediction_card(title: str, res: dict):
         return
     pred_id, pred_conf, raw_p, cal_p = res["pred_id"], res["pred_conf"], res["raw_probs"], res["cal_probs"]
     logits_np = res.get("logits")
+    alert_level = res.get("alert_level", "NORMAL")
     col_img, col_info = st.columns([1, 2])
     with col_img:
         st_image_compat(res["cropped_rgb"], caption=f"切り抜き入力 ({res['mode_str']})", use_container_width=True)
     with col_info:
-        st.markdown(f"**単発判定**: `ID {pred_id}` — **{CLASS_NAMES[pred_id]}** (Conf: `{pred_conf:.2f}`)")
+        st.markdown(
+            f"**単発判定**: `{alert_level}` / `ID {pred_id}` — **{CLASS_NAMES[pred_id]}** (Conf: `{pred_conf:.2f}`)"
+        )
         st.caption(f"検出モード: `{res['mode_str']}` | 平均輝度: `{res.get('mean_luma', 0.0):.1f}`")
         if logits_np is not None:
             st.caption(f"Logits: [{logits_np[0]:.3f}, {logits_np[1]:.3f}]")
@@ -814,17 +834,24 @@ def _rows_to_csv_bytes(rows: list[dict]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def _reset_settings(default_eye_align: bool = True, default_wb_alpha: float = SOFT_WB_ALPHA):
+def _apply_ckpt_thresholds(meta: dict):
+    if meta.get("ckpt_temp") is not None:
+        st.session_state["temp"] = float(np.clip(meta["ckpt_temp"], 0.30, 3.00))
+    if meta.get("ckpt_thresh") is not None:
+        st.session_state["hypo_thresh"] = float(np.clip(meta["ckpt_thresh"], 0.10, 0.95))
+
+
+def _reset_settings(meta: dict):
     defaults = {
-        "temp": 1.00,
-        "hypo_thresh": HYPO_THRESH_DEFAULT,
+        "temp": float(np.clip(meta.get("ckpt_temp") if meta.get("ckpt_temp") is not None else 1.00, 0.30, 3.00)),
+        "hypo_thresh": float(np.clip(meta.get("ckpt_thresh") if meta.get("ckpt_thresh") is not None else HYPO_THRESH_DEFAULT, 0.10, 0.95)),
         "b_non_hypo": 1.00,
         "b_hypo": 1.00,
         "hypo_watch_thresh": HYPO_WATCH_THRESHOLD,
-        "use_eye_align": bool(default_eye_align),
+        "use_eye_align": bool(meta.get("eye_align", True)),
         "enable_mask": True,
         "apply_wb": ENABLE_GRAY_WORLD_WB,
-        "wb_alpha": float(default_wb_alpha),
+        "wb_alpha": float(meta.get("wb_alpha", SOFT_WB_ALPHA)),
         "enable_clahe": True,
         "low_conf_thresh": LOW_CONF_THRESHOLD,
         "low_luma_thresh": LOW_LUMA_THRESHOLD,
@@ -850,19 +877,24 @@ def main():
 
         st.session_state.setdefault("use_eye_align", bool(meta.get("eye_align", True)))
         st.session_state.setdefault("wb_alpha", float(meta.get("wb_alpha", SOFT_WB_ALPHA)))
+        st.session_state.setdefault("hypo_thresh", HYPO_THRESH_DEFAULT)
+        st.session_state.setdefault("hypo_watch_thresh", HYPO_WATCH_THRESHOLD)
 
-        if st.button("設定をリセット", use_container_width=False):
-            _reset_settings(
-                default_eye_align=bool(meta.get("eye_align", True)),
-                default_wb_alpha=float(meta.get("wb_alpha", SOFT_WB_ALPHA)),
-            )
-            st.rerun()
+        col_r1, col_r2 = st.columns(2)
+        with col_r1:
+            if st.button("設定をリセット", use_container_width=True):
+                _reset_settings(meta)
+                st.rerun()
+        with col_r2:
+            if st.button("ckpt値適用", use_container_width=True):
+                _apply_ckpt_thresholds(meta)
+                st.rerun()
 
         temp = st.slider("Temperature", 0.30, 3.00, 1.00, 0.05, key="temp")
-        hypo_thresh = st.slider("低血糖判定しきい値 (P_hypo)", 0.10, 0.90, HYPO_THRESH_DEFAULT, 0.02, key="hypo_thresh")
+        hypo_thresh = st.slider("低血糖判定しきい値 (P_hypo)", 0.10, 0.95, HYPO_THRESH_DEFAULT, 0.02, key="hypo_thresh")
         b_non_hypo = st.number_input("非低血糖 Boost (ID 0)", 0.10, 5.00, 1.00, 0.05, key="b_non_hypo")
         b_hypo = st.number_input("低血糖 Boost (ID 1)", 0.10, 5.00, 1.00, 0.05, key="b_hypo")
-        hypo_watch_thresh = st.slider("低血糖要注意アラート閾値", 0.05, 0.70, HYPO_WATCH_THRESHOLD, 0.01, key="hypo_watch_thresh")
+        hypo_watch_thresh = st.slider("低血糖要注意アラート閾値", 0.05, 0.85, HYPO_WATCH_THRESHOLD, 0.01, key="hypo_watch_thresh")
         use_eye_align = st.checkbox("両目基準アラインメント (EyeAlign)", key="use_eye_align")
         enable_mask = st.checkbox("顔輪郭ポリゴンマスク (Fallback用)", True, key="enable_mask")
         apply_wb = st.checkbox("ソフト Gray-World WB", ENABLE_GRAY_WORLD_WB, key="apply_wb")
@@ -880,9 +912,11 @@ def main():
         return
 
     align_status = "ON" if (use_eye_align and align_and_cut_face_by_eyes is not None) else "OFF"
+    ckpt_temp_str = f"{meta['ckpt_temp']:.2f}" if meta.get("ckpt_temp") is not None else "N/A"
+    ckpt_th_str = f"{meta['ckpt_thresh']:.2f}" if meta.get("ckpt_thresh") is not None else "N/A"
     st.info(
         f"モデル: `{meta['model_name']}` (size=`{meta['img_size']}`, expr_dim=`{meta['expr_dim']}`, "
-        f"remap=`{meta['remap_mode']}`, EyeAlign=`{align_status}`, device=`{device_str}`) | "
+        f"ckpt_temp=`{ckpt_temp_str}`, ckpt_th=`{ckpt_th_str}`, EyeAlign=`{align_status}`, device=`{device_str}`) | "
         f"輪郭抽出器: `{extractor.mode_label}`"
     )
 
@@ -907,7 +941,7 @@ def main():
                 img_bgr = decode_bytes_to_bgr_exif(up.getvalue())
                 if img_bgr is None:
                     skipped += 1
-                    rows.append({"No": idx, "ファイル名": up.name, "判定": "読込失敗", "検出モード": "none", "平均輝度": 0.0, "アラート": "読込失敗"})
+                    rows.append({"No": idx, "ファイル名": up.name, "判定": "読込失敗", "alert_level": "SKIP", "検出モード": "none", "平均輝度": 0.0, "アラート": "読込失敗"})
                     continue
                 res = predict_single_bgr(
                     img_bgr, model, device_str, meta, extractor, temp, class_boosts, hypo_thresh,
@@ -915,15 +949,15 @@ def main():
                 )
                 if not res["face_ok"]:
                     skipped += 1
-                    rows.append({"No": idx, "ファイル名": up.name, "判定": "顔未検出スキップ", "検出モード": res["mode_str"], "平均輝度": round(res["mean_luma"], 1), "アラート": res["alert_msg"] or "顔未検出"})
+                    rows.append({"No": idx, "ファイル名": up.name, "判定": "顔未検出スキップ", "alert_level": "SKIP", "検出モード": res["mode_str"], "平均輝度": round(res["mean_luma"], 1), "アラート": res["alert_msg"] or "顔未検出"})
                     if show_each_card:
                         render_prediction_card(f"[{idx}/{len(uploaded_files)}] {up.name}", res)
                     continue
                 valid += 1
                 pid = res["pred_id"]
                 counts[pid] += 1
-                alerts += int(bool(res["alert_msg"]))
-                watches += int(res["is_hypo_watch"])
+                alerts += int(res["is_hypo_alert"])
+                watches += int(res["is_hypo_alert"] or res["is_hypo_watch"])
                 rows.append({
                     "No": idx,
                     "ファイル名": up.name,
@@ -931,6 +965,9 @@ def main():
                     "Conf": round(res["pred_conf"], 2),
                     "非低血糖": round(float(res["cal_probs"][0]), 2),
                     "低血糖": round(float(res["cal_probs"][1]), 2),
+                    "alert_level": res["alert_level"],
+                    "hypo_alert": int(res["is_hypo_alert"]),
+                    "hypo_watch": int(res["is_hypo_alert"] or res["is_hypo_watch"]),
                     "検出モード": res["mode_str"],
                     "平均輝度": round(res["mean_luma"], 1),
                     "アラート": res["alert_msg"] or "",
@@ -938,7 +975,7 @@ def main():
                 if show_each_card:
                     render_prediction_card(f"[{idx}/{len(uploaded_files)}] {up.name}", res)
             st.markdown("---")
-            st.text(f"[集計] 有効:{valid} 未検出:{skipped} アラート:{alerts}(要注意:{watches}) | 非低血糖:{counts[0]} 低血糖:{counts[1]} ({time.time()-t0:.1f}s)")
+            st.text(f"[集計] 有効:{valid} 未検出:{skipped} 低血糖判定:{alerts}(判定/要注意:{watches}) | 非低血糖:{counts[0]} 低血糖:{counts[1]} ({time.time()-t0:.1f}s)")
             if rows:
                 st.dataframe(rows)
                 st.download_button("静止画CSVをダウンロード", _rows_to_csv_bytes(rows), "predict_v93_bin_single.csv", "text/csv")
@@ -972,7 +1009,7 @@ def main():
                         img_bgr = decode_bytes_to_bgr_exif(img_path.read_bytes())
                         if img_bgr is None:
                             skipped += 1
-                            rows.append({"No": i, "ファイル": disp_name, "判定": "読込失敗", "検出モード": "none", "平均輝度": 0.0, "アラート": "読込失敗"})
+                            rows.append({"No": i, "ファイル": disp_name, "判定": "読込失敗", "alert_level": "SKIP", "検出モード": "none", "平均輝度": 0.0, "アラート": "読込失敗"})
                         else:
                             res = predict_single_bgr(
                                 img_bgr, model, device_str, meta, extractor, temp, class_boosts, hypo_thresh,
@@ -980,13 +1017,13 @@ def main():
                             )
                             if not res["face_ok"]:
                                 skipped += 1
-                                rows.append({"No": i, "ファイル": disp_name, "判定": "顔未検出スキップ", "検出モード": res["mode_str"], "平均輝度": round(res["mean_luma"], 1), "アラート": res["alert_msg"] or "顔未検出"})
+                                rows.append({"No": i, "ファイル": disp_name, "判定": "顔未検出スキップ", "alert_level": "SKIP", "検出モード": res["mode_str"], "平均輝度": round(res["mean_luma"], 1), "アラート": res["alert_msg"] or "顔未検出"})
                             else:
                                 valid += 1
                                 pid = res["pred_id"]
                                 counts[pid] += 1
-                                alerts += int(bool(res["alert_msg"]))
-                                watches += int(res["is_hypo_watch"])
+                                alerts += int(res["is_hypo_alert"])
+                                watches += int(res["is_hypo_alert"] or res["is_hypo_watch"])
                                 rows.append({
                                     "No": i,
                                     "ファイル": disp_name,
@@ -994,6 +1031,9 @@ def main():
                                     "Conf": round(res["pred_conf"], 2),
                                     "非低血糖": round(float(res["cal_probs"][0]), 2),
                                     "低血糖": round(float(res["cal_probs"][1]), 2),
+                                    "alert_level": res["alert_level"],
+                                    "hypo_alert": int(res["is_hypo_alert"]),
+                                    "hypo_watch": int(res["is_hypo_alert"] or res["is_hypo_watch"]),
                                     "検出モード": res["mode_str"],
                                     "平均輝度": round(res["mean_luma"], 1),
                                     "アラート": res["alert_msg"] or "",
@@ -1001,7 +1041,7 @@ def main():
                         prog.progress(i / len(img_files))
                     st.session_state["batch_rows"] = rows
                     st.session_state["batch_summary"] = (
-                        f"[集計] 有効:{valid} 未検出:{skipped} アラート:{alerts}(要注意:{watches}) | "
+                        f"[集計] 有効:{valid} 未検出:{skipped} 低血糖判定:{alerts}(判定/要注意:{watches}) | "
                         f"非低血糖:{counts[0]} 低血糖:{counts[1]} ({time.time()-t0:.1f}s)"
                     )
         if st.session_state["batch_summary"]:
