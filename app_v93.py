@@ -1,9 +1,9 @@
 ﻿# -*- coding: utf-8 -*-
 """
-IDDM V93/V94 2値分類 Streamlit アプリ（非低血糖 >=70 vs 低血糖 <70 / 改良版）
+IDDM V93/V94 2値分類 Streamlit アプリ（非低血糖 >=70 vs 低血糖 <70 / 0.5超判定）
 - mobilenetv3_v94_binary_best.pth (num_classes=2, expr_dim=9, backbone.timm_model.*) 対応
 - チェックポイント内の temperature / best_hypo_thresh 読み込み＆反映対応
-- 2段階アラート (ALERT >= 0.80 / WATCH >= 0.50 / NORMAL) と CSV 出力を統一
+- 0.5超判定（ALERT > 0.50 / WATCH > 0.50 / NORMAL）と CSV 出力を統一
 - 旧 Streamlit (use_container_width 未対応) 互換 st_image_compat()
 """
 
@@ -61,7 +61,7 @@ CLAHE_CLIP_LIMIT = 2.5
 CLAHE_TILE_GRID = (8, 8)
 LOW_CONF_THRESHOLD = 0.55
 LOW_LUMA_THRESHOLD = 65.0
-HYPO_THRESH_DEFAULT = 0.80
+HYPO_THRESH_DEFAULT = 0.50
 HYPO_WATCH_THRESHOLD = 0.50
 
 DEFAULT_IMAGE_SIZE = 224
@@ -757,17 +757,17 @@ def predict_single_bgr(
 
     p_hypo = float(cal_p[HYPO_CLASS_ID])
     eff_watch = min(float(hypo_watch_thresh), float(hypo_thresh))
-    is_hypo_alert = p_hypo >= float(hypo_thresh)
-    is_hypo_watch = (not is_hypo_alert) and (p_hypo >= eff_watch)
+    is_hypo_alert = p_hypo > float(hypo_thresh)
+    is_hypo_watch = (not is_hypo_alert) and (p_hypo > eff_watch)
     alert_level = "ALERT" if is_hypo_alert else ("WATCH" if is_hypo_watch else "NORMAL")
 
     pred_id = HYPO_CLASS_ID if is_hypo_alert else NON_HYPO_CLASS_ID
     pred_conf = float(cal_p[pred_id])
 
     if is_hypo_alert:
-        reasons.append(f"低血糖判定(P_hypo={p_hypo:.2f} >= {hypo_thresh:.2f})")
+        reasons.append(f"低血糖判定(P_hypo={p_hypo:.2f} > {hypo_thresh:.2f})")
     elif is_hypo_watch:
-        reasons.append(f"低血糖要注意(P_hypo={p_hypo:.2f} >= {eff_watch:.2f})")
+        reasons.append(f"低血糖要注意(P_hypo={p_hypo:.2f} > {eff_watch:.2f})")
     if pred_conf < low_conf_thresh:
         reasons.append(f"低確度({pred_conf:.2f} < {low_conf_thresh:.2f})")
     if "clahe_fallback" in mode_str:
@@ -891,10 +891,10 @@ def main():
                 st.rerun()
 
         temp = st.slider("Temperature", 0.30, 3.00, 1.00, 0.05, key="temp")
-        hypo_thresh = st.slider("低血糖判定しきい値 (P_hypo)", 0.10, 0.95, HYPO_THRESH_DEFAULT, 0.02, key="hypo_thresh")
+        hypo_thresh = st.slider("低血糖判定しきい値 (P_hypo >)", 0.10, 0.95, HYPO_THRESH_DEFAULT, 0.02, key="hypo_thresh")
         b_non_hypo = st.number_input("非低血糖 Boost (ID 0)", 0.10, 5.00, 1.00, 0.05, key="b_non_hypo")
         b_hypo = st.number_input("低血糖 Boost (ID 1)", 0.10, 5.00, 1.00, 0.05, key="b_hypo")
-        hypo_watch_thresh = st.slider("低血糖要注意アラート閾値", 0.05, 0.85, HYPO_WATCH_THRESHOLD, 0.01, key="hypo_watch_thresh")
+        hypo_watch_thresh = st.slider("低血糖要注意アラート閾値 (>)", 0.05, 0.85, HYPO_WATCH_THRESHOLD, 0.01, key="hypo_watch_thresh")
         use_eye_align = st.checkbox("両目基準アラインメント (EyeAlign)", key="use_eye_align")
         enable_mask = st.checkbox("顔輪郭ポリゴンマスク (Fallback用)", True, key="enable_mask")
         apply_wb = st.checkbox("ソフト Gray-World WB", ENABLE_GRAY_WORLD_WB, key="apply_wb")
